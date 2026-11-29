@@ -1,0 +1,121 @@
+"""
+Binance Stocks 美股 ETF 全自动执行工程 — 配置与策略冻结参数模块
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List
+
+# 目录与文件路径
+LIVE_DIR: Path = Path(__file__).resolve().parent
+PROJECT_ROOT: Path = LIVE_DIR.parent
+ENV_FILE: Path = LIVE_DIR / ".env"
+STATE_FILE: Path = LIVE_DIR / "state.json"
+PENDING_PLAN_FILE: Path = LIVE_DIR / "pending_plan.json"
+LOGS_DIR: Path = LIVE_DIR / "logs"
+AUDIT_LOG_FILE: Path = LOGS_DIR / "execution_audit.csv"
+
+# 正式冻结的美股候选池 1（避开 QQQ，与场外纳指定投互补）
+US_LIVE_POOL: Dict[str, Dict[str, object]] = {
+    "SPY": {"name": "标普500ETF", "weight": 0.25},
+    "SMH": {"name": "美国半导体ETF", "weight": 0.25},
+    "SCHD": {"name": "美股红利低波ETF", "weight": 0.25},
+    "GLD": {"name": "美股黄金ETF", "weight": 0.25},
+}
+
+# 探路脚本额外探测的空仓停泊标的（超短美债 ETF）
+PROBE_EXTRA_TICKERS: Dict[str, str] = {
+    "SGOV": "0-3月超短美债ETF(空仓停泊候选)",
+}
+
+# 冻结的 v2.0（方案 A）策略核心参数（与回测 100% 一致，禁止随意改动）
+LONG_MA: int = 200
+BUFFER_PCT: float = 0.02
+ATR_WINDOW: int = 20
+ATR_STOP_MULT: float = 4.5
+COOLDOWN_DAYS: int = 10
+VOL_WINDOW: int = 60
+REBALANCE_DRIFT_THRESHOLD: float = 0.05  # 每月首个评估周五偏离 > 5% 才调仓
+
+# 6 道安全护栏硬性阈值
+PROBE_SPREAD_WARN_PCT: float = 0.002     # probe_binance.py 点差 > 0.2% 标红警告
+EXEC_SPREAD_BLOCK_PCT: float = 0.003     # live_bot.py 点差 > 0.3% 暂停下单并告警
+LIMIT_BUY_SLIPPAGE: float = 0.002        # 限价买入 = 卖一价 × 1.002
+LIMIT_SELL_SLIPPAGE: float = 0.002       # 限价卖出 = 买一价 × 0.998
+BUY_FEE_RESERVE_RATIO: float = 0.005     # 买入前预留 0.5% 资金缓冲（覆盖手续费 + 限价上浮）
+RTH_START_HHMM: tuple[int, int] = (9, 35)
+RTH_END_HHMM: tuple[int, int] = (11, 0)
+
+
+def _load_dotenv_file(path: Path = ENV_FILE) -> None:
+    """零依赖加载 .env 文件（仅填充未在系统环境变量中设置的键）。"""
+    if not path.exists():
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    api_key: str
+    api_secret: str
+    base_url: str
+    proxy_url: str
+    webhook_url: str
+    wallet_type: str
+    max_order_usd: float
+    max_total_order_usd: float
+    sim_init_cash_usd: float
+
+    @property
+    def has_credentials(self) -> bool:
+        return (
+            bool(self.api_key)
+            and bool(self.api_secret)
+            and "your_binance_api" not in self.api_key
+            and "your_binance_api" not in self.api_secret
+        )
+
+    @property
+    def proxies(self) -> Dict[str, str] | None:
+        if not self.proxy_url:
+            return None
+        return {"http": self.proxy_url, "https": self.proxy_url}
+
+
+def load_runtime_settings() -> RuntimeSettings:
+    """读取 .env 并返回强类型运行配置。"""
+    _load_dotenv_file(ENV_FILE)
+    wallet = os.environ.get("BINANCE_WALLET_TYPE", "CARD").strip().upper()
+    if wallet not in {"CARD", "MAIN"}:
+        wallet = "CARD"
+    return RuntimeSettings(
+        api_key=os.environ.get("BINANCE_API_KEY", "").strip(),
+        api_secret=os.environ.get("BINANCE_API_SECRET", "").strip(),
+        base_url=os.environ.get("BINANCE_BASE_URL", "https://api.binance.com").strip().rstrip("/"),
+        proxy_url=os.environ.get("PROXY_URL", "").strip(),
+        webhook_url=os.environ.get("WEBHOOK_URL", "").strip(),
+        wallet_type=wallet,
+        max_order_usd=float(os.environ.get("MAX_ORDER_USD", "1000")),
+        max_total_order_usd=float(os.environ.get("MAX_TOTAL_ORDER_USD", "4000")),
+        sim_init_cash_usd=float(os.environ.get("SIM_INIT_CASH_USD", "5000")),
+    )
+
+
+def get_pool_symbols() -> List[str]:
+    return list(US_LIVE_POOL.keys())
+
+
+def get_pool_names() -> Dict[str, str]:
+    return {s: str(meta["name"]) for s, meta in US_LIVE_POOL.items()}

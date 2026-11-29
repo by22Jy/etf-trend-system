@@ -1,0 +1,25 @@
+# Python 环境与缓存
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# 敏感密钥与实盘状态（严禁提交到 Git！）
+.env
+*.env
+binance_us_live/.env
+portfolio_state.json
+binance_us_live/state.json
+binance_us_live/pending_plan.json
+binance_us_live/logs/
+output/live_trades_log.csv
+
+# 本地行情缓存与大体积输出产物（运行脚本会自动重新拉取/生成）
+data/
+output/*.png
+output/*.csv
+
+# 系统临时文件
+.DS_Store
+*.log

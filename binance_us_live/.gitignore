@@ -1,0 +1,8 @@
+# 严格禁止提交真实 API 密钥与本地运行态文件
+.env
+state.json
+pending_plan.json
+logs/
+__pycache__/
+*.pyc
+*.log
