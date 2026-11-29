@@ -97,7 +97,7 @@ def _extract_list_rows(resp: Any, endpoint_name: str) -> List[Dict[str, Any]]:
     if isinstance(resp, list):
         return resp
     if isinstance(resp, dict):
-        for k in ("rows", "data", "list", "records"):
+        for k in ("items", "rows", "data", "list", "records"):
             if k in resp:
                 val = resp[k]
                 if val is None:
@@ -105,7 +105,9 @@ def _extract_list_rows(resp: Any, endpoint_name: str) -> List[Dict[str, Any]]:
                 if isinstance(val, list):
                     return val
                 raise HoldingsReconstructionError(f"{endpoint_name} 字段 {k} 不是列表: {type(val)}")
-        raise HoldingsReconstructionError(f"{endpoint_name} 返回未知字典结构，缺少 rows/data/list/records: {list(resp.keys())}")
+        raise HoldingsReconstructionError(
+            f"{endpoint_name} 返回未知字典结构，缺少 items/rows/data/list/records: {list(resp.keys())}"
+        )
     raise HoldingsReconstructionError(f"{endpoint_name} 返回异常类型: {type(resp)}")
 
 
