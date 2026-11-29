@@ -11,16 +11,63 @@ import numpy as np
 import pandas as pd
 from tabulate import tabulate
 
-from backtester import _compute_base_weights, _prepare_indicators
 from binance_client import decimal_to_plain_str
 from common.store import ET_TZ, LOCAL_TZ, atomic_write_json
 from common.wallet import get_other_whitelist_cash as _get_other_whitelist_cash, get_trading_usdc as _get_trading_usdc
-from config import DEFAULT_STRATEGY_CONFIG
 from market_data import load_us_etf_strict
-from settings import ATR_STOP_MULT, BUFFER_PCT, LONG_MA, REBALANCE_DRIFT_THRESHOLD, RuntimeSettings, US_LIVE_POOL, get_pool_names, get_pool_symbols
+from settings import (
+    ATR_STOP_MULT,
+    ATR_WINDOW,
+    BUFFER_PCT,
+    LONG_MA,
+    REBALANCE_DRIFT_THRESHOLD,
+    RuntimeSettings,
+    US_LIVE_POOL,
+    VOL_WINDOW,
+    get_pool_names,
+    get_pool_symbols,
+)
 from . import BOLD, CYAN, RED, RESET, YELLOW, EquityContext
 from .market_hours import _is_symbol_in_cooldown, get_et_week_key
 from .reconciler import append_audit, is_effective_position, load_or_init_state, save_state
+
+
+def _prepare_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """严格无未来函数计算 MA200、ATR(20) 与 60 日波动率（完全独立于 backtest/）。"""
+    out = df[["open", "high", "low", "close", "volume"]].copy()
+    out["ma_long"] = out["close"].rolling(window=LONG_MA, min_periods=LONG_MA).mean()
+    prev_close = out["close"].shift(1)
+    tr = pd.concat(
+        [
+            out["high"] - out["low"],
+            (out["high"] - prev_close).abs(),
+            (out["low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    out["atr"] = tr.rolling(window=ATR_WINDOW, min_periods=ATR_WINDOW).mean()
+    out["vol"] = out["close"].pct_change().rolling(window=VOL_WINDOW, min_periods=VOL_WINDOW).std(ddof=1)
+    return out
+
+
+def _compute_base_weights(
+    symbols: List[str],
+    static_weights: Dict[str, float],
+    vol_today: Dict[str, float],
+    weighting_mode: str = "inv_vol",
+) -> Dict[str, float]:
+    """按 60 日历史波动率倒数计算各标的目标资金预算上限（之和 <= static_weights 之和）。"""
+    total_cap = sum(static_weights[s] for s in symbols)
+    if weighting_mode == "equal" or len(symbols) == 1:
+        return {s: static_weights[s] for s in symbols}
+    inv_vols = {
+        s: (1.0 / vol_today[s]) if (not np.isnan(vol_today[s]) and vol_today[s] > 1e-8) else 0.0
+        for s in symbols
+    }
+    inv_sum = sum(inv_vols.values())
+    if inv_sum <= 0.0:
+        return {s: static_weights[s] for s in symbols}
+    return {s: total_cap * (inv_vols[s] / inv_sum) for s in symbols}
 
 
 def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str, *, context: EquityContext | None = None) -> None:
@@ -114,7 +161,7 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str,
     is_first_friday = is_friday_bar and dates_aligned and (not friday_intraday_unclosed) and (len(prior_fridays_in_month) == 0)
 
     # 4. 计算指标并检查 NaN 完整性；同步更新高水位
-    ind_map = {s: _prepare_indicators(us_data[s], DEFAULT_STRATEGY_CONFIG) for s in symbols}
+    ind_map = {s: _prepare_indicators(us_data[s]) for s in symbols}
     latest_closes = {s: float(ind_map[s]["close"].iloc[-1]) for s in symbols}
     has_nan_indicator = any(
         np.isnan(float(ind_map[s]["ma_long"].iloc[-1]))

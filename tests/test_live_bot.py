@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-LIVE_DIR = Path(__file__).resolve().parent
+LIVE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LIVE_DIR))
 sys.path.insert(0, str(LIVE_DIR.parent))
 

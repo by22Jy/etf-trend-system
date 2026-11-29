@@ -5,14 +5,18 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# 敏感密钥与实盘状态（严禁提交到 Git！）
+# 敏感密钥与实盘运行态文件（严禁提交到 Git！）
 .env
 *.env
-binance_us_live/.env
+state.json
+state.json.tmp
+earn_state.json
+earn_state.json.tmp
+pending_plan.json
 portfolio_state.json
-binance_us_live/state.json
-binance_us_live/pending_plan.json
-binance_us_live/logs/
+.live_bot.lock
+.earn_optimizer.lock
+logs/
 output/live_trades_log.csv
 
 # 本地行情缓存与大体积输出产物（运行脚本会自动重新拉取/生成）

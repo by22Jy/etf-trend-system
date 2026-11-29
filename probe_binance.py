@@ -71,7 +71,7 @@ def main() -> None:
     print(f"  - 资金余额: POST {OFFICIAL_ENDPOINTS['funding_wallet']} (CARD)")
 
     if not settings.has_credentials:
-        print(f"\n{YELLOW}⚠️ 未检测到有效的 BINANCE_API_KEY / BINANCE_API_SECRET，请先配置 binance_us_live/.env！{RESET}")
+        print(f"\n{YELLOW}⚠️ 未检测到有效的 BINANCE_API_KEY / BINANCE_API_SECRET，请先配置项目根目录 .env！{RESET}")
         sys.exit(1)
 
     client = BinanceStocksClient(settings)

@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
 
-# 项目根目录与数据/产物目录
-BASE_DIR: Path = Path(__file__).resolve().parent
+# 项目根目录与数据/产物目录（backtest/ 位于仓库子目录，数据缓存保持在仓库根目录 data/）
+BASE_DIR: Path = Path(__file__).resolve().parent.parent
 CACHE_DIR: Path = BASE_DIR / "data"
 OUTPUT_DIR: Path = BASE_DIR / "output"
 STATE_FILE: Path = BASE_DIR / "portfolio_state.json"

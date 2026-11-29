@@ -11,7 +11,7 @@ from typing import Dict, List, Tuple
 
 # 目录与文件路径
 LIVE_DIR: Path = Path(__file__).resolve().parent
-PROJECT_ROOT: Path = LIVE_DIR.parent
+PROJECT_ROOT: Path = LIVE_DIR
 ENV_FILE: Path = LIVE_DIR / ".env"
 STATE_FILE: Path = LIVE_DIR / "state.json"
 PENDING_PLAN_FILE: Path = LIVE_DIR / "pending_plan.json"

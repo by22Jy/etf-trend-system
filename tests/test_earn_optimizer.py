@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-LIVE_DIR = Path(__file__).resolve().parent
+LIVE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LIVE_DIR))
 sys.path.insert(0, str(LIVE_DIR.parent))
 

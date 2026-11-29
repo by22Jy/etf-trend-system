@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Optional
 
 LIVE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = LIVE_DIR.parent
-sys.path.insert(0, str(LIVE_DIR))
-sys.path.insert(0, str(PROJECT_ROOT))
+PROJECT_ROOT = LIVE_DIR
+if str(LIVE_DIR) not in sys.path:
+    sys.path.insert(0, str(LIVE_DIR))
 
 from binance_client import BinanceAPIError, BinanceStocksClient, HoldingsReconstructionError
 from common.store import ET_TZ, LOCAL_TZ, acquire_account_lock

@@ -12,10 +12,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PROJECT_DIR="${SCRIPT_DIR}"
 VENV_DIR="${PROJECT_DIR}/.venv"
-ENV_FILE="${SCRIPT_DIR}/.env"
-LOG_DIR="${SCRIPT_DIR}/logs"
+ENV_FILE="${PROJECT_DIR}/.env"
+LOG_DIR="${PROJECT_DIR}/logs"
 RUN_USER="${SUDO_USER:-$(whoami)}"
 ACTION="${1:-}"
 
@@ -237,7 +237,7 @@ fi
 echo ""
 echo "========================================================================"
 echo "✅ 完成！常用命令："
-echo "  1) 安装/重置为安全模拟定时任务：bash binance_us_live/deploy_setup.sh --install-cron"
-echo "  2) 确认无误后切换为实盘定时任务：bash binance_us_live/deploy_setup.sh --enable-live"
+echo "  1) 安装/重置为安全模拟定时任务：bash deploy_setup.sh --install-cron"
+echo "  2) 确认无误后切换为实盘定时任务：bash deploy_setup.sh --enable-live"
 echo "  3) 查看下次美东精准触发时间：    systemctl list-timers 'binance-us-etf-*'"
 echo "========================================================================"

@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-LIVE_DIR = Path(__file__).resolve().parent
+LIVE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LIVE_DIR))
 sys.path.insert(0, str(LIVE_DIR.parent))
 
@@ -226,7 +226,7 @@ class TestSignalJob(EquityTestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(sj, "load_us_etf_strict", side_effect=lambda symbol, **kwargs: self.data[symbol]))
             if not real_indicators:
-                stack.enter_context(patch.object(sj, "_prepare_indicators", side_effect=lambda frame, config: frame.copy()))
+                stack.enter_context(patch.object(sj, "_prepare_indicators", side_effect=lambda frame, *args: frame.copy()))
             sj.run_signal_mode(cfg or settings(), False, "signal-test", context=self.context)
         return json.loads(self.context.pending_plan_file.read_text())
 

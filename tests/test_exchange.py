@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-LIVE_DIR = Path(__file__).resolve().parent
+LIVE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LIVE_DIR))
 
 import binance_client as bc
