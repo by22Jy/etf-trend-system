@@ -1320,6 +1320,29 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
     if not swept_any:
         print("  ℹ️  各钱包已无超过最小阈值的未存活期闲置余额。")
 
+    if not moves and not swept_any:
+        held_parts: List[str] = []
+        for a in wl:
+            amt = snap["held_earn"].get(a, 0.0)
+            if amt >= 0.01:
+                p = snap["products"].get(a) or {}
+                pid = str(p.get("product_id") or f"{a}001")
+                # 按实际持仓水位计算加权真实年化（而非仅看最高阶梯）
+                rem_w = amt
+                weighted_apr_sum = 0.0
+                for seg in parse_product_segments(p) if p else []:
+                    seg_len = float("inf") if math.isinf(seg.hi) else (seg.hi - seg.lo)
+                    take = min(rem_w, seg_len)
+                    if take > 0:
+                        weighted_apr_sum += take * seg.effective_apr
+                        rem_w -= take
+                    if rem_w <= 1e-6:
+                        break
+                eff_apr = (weighted_apr_sum / amt) if amt > 0 else float(p.get("total_top_apr") or 0.0)
+                held_parts.append(f"{pid}: ${amt:,.2f} @ {eff_apr*100:.2f}%")
+        held_desc = "、".join(held_parts) if held_parts else "当前暂无活期持仓"
+        summary_lines.append(f"• ✅ **当前配置已是最优**（{held_desc}），本次无操作")
+
     send_webhook(
         settings.webhook_url,
         title=f"💰 多稳定币活期优化报告 ({mode_tag})",
