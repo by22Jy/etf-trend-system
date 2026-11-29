@@ -2,6 +2,8 @@
 .env
 state.json
 state.json.tmp
+earn_state.json
+earn_state.json.tmp
 pending_plan.json
 .live_bot.lock
 logs/

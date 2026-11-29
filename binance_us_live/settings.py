@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 # 目录与文件路径
 LIVE_DIR: Path = Path(__file__).resolve().parent
@@ -18,6 +18,18 @@ PENDING_PLAN_FILE: Path = LIVE_DIR / "pending_plan.json"
 LOCK_FILE: Path = LIVE_DIR / ".live_bot.lock"
 LOGS_DIR: Path = LIVE_DIR / "logs"
 AUDIT_LOG_FILE: Path = LOGS_DIR / "execution_audit.csv"
+EARN_AUDIT_LOG_FILE: Path = LOGS_DIR / "earn_audit.csv"
+EARN_LOCK_FILE: Path = LIVE_DIR / ".earn_optimizer.lock"
+
+# 多稳定币动态活期默认白名单与单币仓位上限（占总闲置现金比例，可在 .env 覆盖）
+DEFAULT_EARN_WHITELIST: List[str] = ["USDC", "USDT", "RLUSD", "U", "USD1"]
+DEFAULT_EARN_COIN_CAPS: Dict[str, float] = {
+    "USDC": 1.00,   # 美股结算主币，无上限
+    "USDT": 0.60,   # 一线高流动性稳定币
+    "RLUSD": 0.50,  # 美国 NYDFS+OCC 双监管，BNY 托管
+    "U": 0.35,      # 币安生态稳定币（BVI 离岸主体，设上限控制集中度）
+    "USD1": 0.25,   # 曾出现 -6% 瞬时脱锚，严控单币上限并开启双向脱锚保护
+}
 
 # 正式冻结的美股候选池 1（避开 QQQ，与场外纳指定投互补）
 US_LIVE_POOL: Dict[str, Dict[str, object]] = {
@@ -83,6 +95,18 @@ class RuntimeSettings:
     auto_earn_idle_usdc: bool = True
     earn_min_subscribe_usd: float = 10.0
     earn_keep_cash_buffer_usd: float = 0.0
+    earn_whitelist: Tuple[str, ...] = ("USDC", "USDT", "RLUSD", "U", "USD1")
+    earn_coin_caps: Dict[str, float] | None = None
+    earn_max_buy_depeg_pct: float = 0.0025     # 换入非 USDC 稳定币前：偏离 1.0 超 ±0.25% 拒买
+    earn_max_sell_depeg_pct: float = 0.0030    # 换回 USDC 前：偏离 1.0 超 ±0.30% 拒割肉并告警
+    earn_max_swap_spread_pct: float = 0.0015   # 现货稳定币对点差超 0.15% 拒换
+    earn_min_apr_advantage: float = 0.015      # 跨稳定币搬运最小年化利差门槛 (+1.5%)
+    earn_min_move_usd: float = 100.0           # 跨稳定币单次搬运最小金额 ($100)
+    earn_max_single_swap_usd: float = 2000.0   # 单笔稳定币互换硬熔断上限 ($2000)
+
+    def get_earn_cap(self, asset: str) -> float:
+        caps = self.earn_coin_caps if self.earn_coin_caps is not None else DEFAULT_EARN_COIN_CAPS
+        return float(caps.get(asset.upper(), 0.25))
 
     @property
     def has_credentials(self) -> bool:
@@ -111,6 +135,20 @@ def load_runtime_settings() -> RuntimeSettings:
         )
     auto_earn_raw = os.environ.get("AUTO_EARN_IDLE_USDC", "true").strip().lower()
     auto_earn = auto_earn_raw in {"1", "true", "yes", "on"}
+
+    wl_raw = os.environ.get("EARN_WHITELIST", ",".join(DEFAULT_EARN_WHITELIST)).strip()
+    wl = tuple(dict.fromkeys(x.strip().upper() for x in wl_raw.split(",") if x.strip())) or tuple(DEFAULT_EARN_WHITELIST)
+    if "USDC" not in wl:
+        wl = ("USDC",) + wl
+
+    caps = dict(DEFAULT_EARN_COIN_CAPS)
+    caps_raw = os.environ.get("EARN_COIN_CAPS", "").strip()
+    if caps_raw:
+        for pair in caps_raw.split(","):
+            if ":" in pair:
+                k, v = pair.split(":", 1)
+                caps[k.strip().upper()] = max(0.0, min(1.0, float(v.strip())))
+
     return RuntimeSettings(
         api_key=os.environ.get("BINANCE_API_KEY", "").strip(),
         api_secret=os.environ.get("BINANCE_API_SECRET", "").strip(),
@@ -124,6 +162,14 @@ def load_runtime_settings() -> RuntimeSettings:
         auto_earn_idle_usdc=auto_earn,
         earn_min_subscribe_usd=float(os.environ.get("EARN_MIN_SUBSCRIBE_USD", "10")),
         earn_keep_cash_buffer_usd=float(os.environ.get("EARN_KEEP_CASH_BUFFER_USD", "0")),
+        earn_whitelist=wl,
+        earn_coin_caps=caps,
+        earn_max_buy_depeg_pct=float(os.environ.get("EARN_MAX_BUY_DEPEG_PCT", "0.0025")),
+        earn_max_sell_depeg_pct=float(os.environ.get("EARN_MAX_SELL_DEPEG_PCT", "0.0030")),
+        earn_max_swap_spread_pct=float(os.environ.get("EARN_MAX_SWAP_SPREAD_PCT", "0.0015")),
+        earn_min_apr_advantage=float(os.environ.get("EARN_MIN_APR_ADVANTAGE", "0.015")),
+        earn_min_move_usd=float(os.environ.get("EARN_MIN_MOVE_USD", "100")),
+        earn_max_single_swap_usd=float(os.environ.get("EARN_MAX_SINGLE_SWAP_USD", "2000")),
     )
 
 

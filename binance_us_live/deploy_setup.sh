@@ -134,7 +134,35 @@ AccuracySec=30s
 WantedBy=timers.target
 EOF
 
-  # 2) 周一/周二执行服务与定时器（09:38 主跑 + 10:15 窗口内自动补跑；周一已完成则后续静默跳过）
+  # 2) 周一/周二美股开盘前自动备钱服务与定时器（09:20 主备钱 + 10:05 补跑前再备钱；与执行模式同步 --dry-run / --live）
+  sudo tee /etc/systemd/system/binance-us-etf-prepare-cash.service >/dev/null <<EOF
+[Unit]
+Description=Binance US ETF v2.2 Pre-Open Multi-Stablecoin Cash Preparation (${EXEC_FLAG})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+WorkingDirectory=${PROJECT_DIR}
+ExecStart=/bin/bash -lc 'exec "${VENV_DIR}/bin/python" "${SCRIPT_DIR}/earn_optimizer.py" --mode prepare-cash ${EXEC_FLAG} >> "${LOG_DIR}/cron_prepare_cash.log" 2>&1'
+EOF
+
+  sudo tee /etc/systemd/system/binance-us-etf-prepare-cash.timer >/dev/null <<EOF
+[Unit]
+Description=Run Pre-Open Cash Preparation Mon/Tue 09:20 & 10:05 America/New_York (${EXEC_FLAG})
+
+[Timer]
+OnCalendar=Mon,Tue *-*-* 09:20:00 America/New_York
+OnCalendar=Mon,Tue *-*-* 10:05:00 America/New_York
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  # 3) 周一/周二执行服务与定时器（09:38 主跑 + 10:15 窗口内自动补跑；周一已完成则后续静默跳过）
   sudo tee /etc/systemd/system/binance-us-etf-execute.service >/dev/null <<EOF
 [Unit]
 Description=Binance US ETF v2.2 Execution Bot (${EXEC_FLAG})
@@ -162,10 +190,41 @@ AccuracySec=15s
 WantedBy=timers.target
 EOF
 
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now binance-us-etf-signal.timer binance-us-etf-execute.timer
+  # 4) 每日闲置多稳定币活期优化服务与定时器（美东 12:15：严格避开 09:30-11:00 美股执行窗口）
+  sudo tee /etc/systemd/system/binance-us-etf-earn-optimize.service >/dev/null <<EOF
+[Unit]
+Description=Binance US ETF v2.2 Daily Multi-Stablecoin Simple Earn Optimizer (${EXEC_FLAG})
+After=network-online.target
+Wants=network-online.target
 
-  echo "  ✅ systemd 美东时区定时任务已生效！下次触发时间预览："
+[Service]
+Type=oneshot
+User=${RUN_USER}
+WorkingDirectory=${PROJECT_DIR}
+ExecStart=/bin/bash -lc 'exec "${VENV_DIR}/bin/python" "${SCRIPT_DIR}/earn_optimizer.py" --mode optimize ${EXEC_FLAG} >> "${LOG_DIR}/cron_earn_optimize.log" 2>&1'
+EOF
+
+  sudo tee /etc/systemd/system/binance-us-etf-earn-optimize.timer >/dev/null <<EOF
+[Unit]
+Description=Run Daily Simple Earn Optimizer at 12:15 America/New_York (${EXEC_FLAG})
+
+[Timer]
+OnCalendar=*-*-* 12:15:00 America/New_York
+Persistent=false
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now \
+    binance-us-etf-signal.timer \
+    binance-us-etf-prepare-cash.timer \
+    binance-us-etf-execute.timer \
+    binance-us-etf-earn-optimize.timer
+
+  echo "  ✅ systemd 美东时区定时任务已生效（signal + prepare-cash + execute + earn-optimize）！下次触发时间预览："
   systemctl list-timers --no-pager 'binance-us-etf-*'
 }
 

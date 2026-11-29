@@ -415,14 +415,23 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str)
         try:
             client = BinanceStocksClient(settings)
             bal = client.get_funding_usdc_balance()
-            earn_pos = client.get_simple_earn_usdc_position()
-            earn_usdc_val = float(earn_pos.get("total_amount") or 0.0)
+            funding_balances = client.get_funding_asset_balances(settings.earn_whitelist)
+            other_fund_val = sum(
+                float(v.get("total") or 0.0)
+                for c, v in funding_balances.items()
+                if c != "USDC"
+            )
+            earn_positions = client.get_simple_earn_positions(settings.earn_whitelist)
+            spot_balances = client.get_spot_asset_balances(settings.earn_whitelist)
+            earn_total_val = sum(float(v.get("total_amount") or 0.0) for v in earn_positions.values())
+            spot_total_val = sum(float(v.get("total") or 0.0) for v in spot_balances.values())
             detailed_pos = client.reconstruct_equity_positions_detailed(target_symbols=symbols)
-            cash_usd = float(bal["total"]) + earn_usdc_val  # 总现金包含 CARD(free+locked+freeze) + 活期理财 USDC
+            cash_usd = float(bal["total"]) + other_fund_val + earn_total_val + spot_total_val
             live_holdings = {s: (detailed_pos[s]["shares"] if s in detailed_pos else Decimal("0")) for s in symbols}
             account_sync_ok = True
             data_source_note = (
-                f"币安真实账户 (CARD=${bal['total']:,.2f} + 活期USDC=${earn_usdc_val:,.2f} + 严格历史重建持仓)"
+                f"币安真实账户 (CARD_USDC=${bal['total']:,.2f} + 资金其他白名单=${other_fund_val:,.2f}"
+                f" + 活期白名单=${earn_total_val:,.2f} + 现货白名单=${spot_total_val:,.2f} + 持仓)"
             )
             for s in symbols:
                 pos_rec = state["positions"][s]
@@ -1328,6 +1337,7 @@ def run_execute_mode(
     free_usdc = Decimal(str(state.get("sim_cash_usd", settings.sim_init_cash_usd)))
     total_usdc = free_usdc
     earn_usdc = Decimal("0")
+    other_whitelist_cash_usd = Decimal("0")  # 非 USDC 活期 + 全白名单现货/资金钱包（与 signal 总权益口径 100% 统一！）
     earn_product_id = "USDC001"
     live_holdings: Dict[str, Decimal] = {
         s: Decimal(str(state["positions"][s].get("shares") or "0")) for s in symbols
@@ -1393,13 +1403,30 @@ def run_execute_mode(
         earn_pos = client.get_simple_earn_usdc_position()
         earn_usdc = Decimal(str(earn_pos.get("total_amount") or "0"))
         earn_product_id = str(earn_pos.get("product_id") or "USDC001")
+        # 统一总权益口径：计入全部白名单非 USDC 活期 + 现货白名单稳定币 + 非 USDC 资金钱包（与 signal 完全对齐）
+        other_whitelist_cash_usd = Decimal("0")
+        if hasattr(client, "get_simple_earn_positions"):
+            all_earn_pos = client.get_simple_earn_positions(settings.earn_whitelist)
+            for a, info in all_earn_pos.items():
+                if a != "USDC":
+                    other_whitelist_cash_usd += Decimal(str(info.get("total_amount") or "0"))
+        if hasattr(client, "get_spot_asset_balances"):
+            all_spot_bal = client.get_spot_asset_balances(settings.earn_whitelist)
+            for a, info in all_spot_bal.items():
+                other_whitelist_cash_usd += Decimal(str(info.get("total") or "0"))
+        if hasattr(client, "get_funding_asset_balances"):
+            non_usdc_wl = [a for a in settings.earn_whitelist if a != "USDC"]
+            if non_usdc_wl:
+                other_fund_bal = client.get_funding_asset_balances(non_usdc_wl)
+                for a, info in other_fund_bal.items():
+                    other_whitelist_cash_usd += Decimal(str(info.get("total") or "0"))
         # 单次全量持仓重建（避免在循环中重复拉取 4 遍触发限频）
         reconstructed_once = client.reconstruct_equity_holdings(target_symbols=symbols)
         live_holdings = {s: reconstructed_once.get(s, Decimal("0")) for s in symbols}
         rules_map = client.get_symbol_rules_map()
         print(
             f"\n  ✅ 币安实时状态 | CARD free=${free_usdc:,.2f}, total=${total_usdc:,.2f} | "
-            f"活期理财 USDC=${earn_usdc:,.2f} | 未成交挂单: {len(open_orders)} 笔"
+            f"活期USDC=${earn_usdc:,.2f} | 其他白名单稳定币=${other_whitelist_cash_usd:,.2f} | 未成交挂单: {len(open_orders)} 笔"
         )
 
     if use_mock and not base_intents and not is_first_friday:
@@ -1426,13 +1453,27 @@ def run_execute_mode(
     )
 
     def _sync_live_account_once() -> None:
-        nonlocal free_usdc, total_usdc, earn_usdc, live_holdings
+        nonlocal free_usdc, total_usdc, earn_usdc, other_whitelist_cash_usd, live_holdings
         if is_live and client is not None:
             b = client.get_funding_usdc_balance()
             free_usdc = b["free"]
             total_usdc = b["total"]
             ep = client.get_simple_earn_usdc_position()
             earn_usdc = Decimal(str(ep.get("total_amount") or "0"))
+            other_cash = Decimal("0")
+            if hasattr(client, "get_simple_earn_positions"):
+                for a, info in client.get_simple_earn_positions(settings.earn_whitelist).items():
+                    if a != "USDC":
+                        other_cash += Decimal(str(info.get("total_amount") or "0"))
+            if hasattr(client, "get_spot_asset_balances"):
+                for a, info in client.get_spot_asset_balances(settings.earn_whitelist).items():
+                    other_cash += Decimal(str(info.get("total") or "0"))
+            if hasattr(client, "get_funding_asset_balances"):
+                non_usdc_wl = [a for a in settings.earn_whitelist if a != "USDC"]
+                if non_usdc_wl:
+                    for a, info in client.get_funding_asset_balances(non_usdc_wl).items():
+                        other_cash += Decimal(str(info.get("total") or "0"))
+            other_whitelist_cash_usd = other_cash
             rec_map = client.reconstruct_equity_holdings(target_symbols=symbols)
             live_holdings = {s: rec_map.get(s, Decimal("0")) for s in symbols}
 
@@ -1477,7 +1518,7 @@ def run_execute_mode(
                 px = ref_closes.get(s, 0.0)
             prices[s] = px
             pos_vals[s] = float(q) * px
-        eff_cash = max(float(total_usdc), sold_proceeds_floor) + float(earn_usdc)
+        eff_cash = max(float(total_usdc), sold_proceeds_floor) + float(earn_usdc) + float(other_whitelist_cash_usd)
         return eff_cash + sum(pos_vals.values()), pos_vals, prices
 
     def _run_sell_task(
@@ -1840,6 +1881,18 @@ def run_execute_mode(
             if isinstance(r, dict) and r.get("side") == "BUY"
         )
         total_desired_buy = sum(float(b["target_usd"]) for b in buy_tasks)
+
+        # 若有非 USDC 白名单资金且 CARD+USDC活期 仍不足覆盖买入，输出明确备钱提示
+        if other_whitelist_cash_usd >= Decimal("10") and total_desired_buy > 1e-6:
+            max_headroom_chk = max(0.0, settings.max_total_order_usd - already_bought_usd)
+            need_chk = min(total_desired_buy, max_headroom_chk) / max(1e-6, (1.0 - BUY_FEE_RESERVE_RATIO))
+            if float(free_usdc + earn_usdc) < need_chk - 1.0:
+                warn_prep = (
+                    f"⚠️ CARD+活期USDC (${float(free_usdc + earn_usdc):,.2f}) 低于买入需求 ${need_chk:,.2f}，"
+                    f"另有 ${float(other_whitelist_cash_usd):,.2f} 位于其他白名单稳定币，请确认 binance-us-etf-prepare-cash 定时任务已执行！"
+                )
+                print(f"  {YELLOW}{warn_prep}{RESET}")
+                audit_summary_lines.append(f"• {warn_prep}")
 
         # 若开启活期自动吃息且资金钱包可用 USDC 不足本次买入，先从 Simple Earn 精确秒级赎回差额到 CARD！
         if settings.auto_earn_idle_usdc and earn_usdc > Decimal("0") and total_desired_buy > 1e-6:
