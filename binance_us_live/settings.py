@@ -1,5 +1,5 @@
 """
-Binance Stocks 美股 ETF 全自动执行工程 — 配置与策略冻结参数模块
+Binance Stocks 美股 ETF 全自动执行工程 — 配置与策略冻结参数模块 (v2.1 安全加固版)
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ PROJECT_ROOT: Path = LIVE_DIR.parent
 ENV_FILE: Path = LIVE_DIR / ".env"
 STATE_FILE: Path = LIVE_DIR / "state.json"
 PENDING_PLAN_FILE: Path = LIVE_DIR / "pending_plan.json"
+LOCK_FILE: Path = LIVE_DIR / ".live_bot.lock"
 LOGS_DIR: Path = LIVE_DIR / "logs"
 AUDIT_LOG_FILE: Path = LOGS_DIR / "execution_audit.csv"
 
@@ -46,6 +47,8 @@ EXEC_SPREAD_BLOCK_PCT: float = 0.003     # live_bot.py 点差 > 0.3% 暂停下�
 LIMIT_BUY_SLIPPAGE: float = 0.002        # 限价买入 = 卖一价 × 1.002
 LIMIT_SELL_SLIPPAGE: float = 0.002       # 限价卖出 = 买一价 × 0.998
 BUY_FEE_RESERVE_RATIO: float = 0.005     # 买入前预留 0.5% 资金缓冲（覆盖手续费 + 限价上浮）
+DUST_POSITION_USD: float = 5.0           # 低于 $5（平台 minNotional）的不可交易碎股微尘视作策略空仓
+MAX_SELL_CHUNKS: int = 6                 # 盈利持仓超单笔上限时，止损/清仓最多自动拆分为 6 笔顺序卖出
 RTH_START_HHMM: tuple[int, int] = (9, 35)
 RTH_END_HHMM: tuple[int, int] = (11, 0)
 
@@ -95,11 +98,14 @@ class RuntimeSettings:
 
 
 def load_runtime_settings() -> RuntimeSettings:
-    """读取 .env 并返回强类型运行配置。"""
+    """读取 .env 并返回强类型运行配置；强制校验资金闭环钱包必须为 CARD。"""
     _load_dotenv_file(ENV_FILE)
     wallet = os.environ.get("BINANCE_WALLET_TYPE", "CARD").strip().upper()
-    if wallet not in {"CARD", "MAIN"}:
-        wallet = "CARD"
+    if wallet != "CARD":
+        raise ValueError(
+            f"不支持 BINANCE_WALLET_TYPE={wallet}：币安美股卖出回款始终结算到资金钱包(CARD)，"
+            f"为保证资金闭环核算准确，自动化实盘仅允许使用 CARD（资金钱包）。"
+        )
     return RuntimeSettings(
         api_key=os.environ.get("BINANCE_API_KEY", "").strip(),
         api_secret=os.environ.get("BINANCE_API_SECRET", "").strip(),

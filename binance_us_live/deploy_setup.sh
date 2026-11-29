@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Binance US ETF v2.0 — Ubuntu 服务器一键初始化与定时任务安装脚本
-# 用法（在项目根目录执行）：
-#   bash binance_us_live/deploy_setup.sh              # 仅安装依赖 + 生成 .env
-#   bash binance_us_live/deploy_setup.sh --install-cron  # 安装安全模拟模式(--dry-run)定时任务
+# Binance US ETF v2.2 — Ubuntu 服务器一键初始化与美东时区 systemd timer 安装脚本
+#
+# 关键加固：
+#   - 采用 Ubuntu 原生 systemd timer + America/New_York 时区（自动适配夏/冬令时）；
+#   - 周六信号 timer 启用 Persistent=true（服务器重启/短暂停机后自动补跑）；
+#   - 周一/周二执行 timer 设 09:38 与 10:15 两次窗口内触发（首次遇瞬时点差/网络抖动自动补跑；已完成则静默跳过）；
+#   - 兼容 sudo bash（自动识别 SUDO_USER 避免误用 root），路径严格加引号，支持读取 .env 中的 PROXY_URL；
+#   - 自动清理旧版 crontab 中的 CRON_TZ 块，杜绝冲突。
 # =============================================================================
 set -euo pipefail
 
@@ -11,11 +15,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VENV_DIR="${PROJECT_DIR}/.venv"
 ENV_FILE="${SCRIPT_DIR}/.env"
-CRON_LOG_DIR="${SCRIPT_DIR}/logs"
+LOG_DIR="${SCRIPT_DIR}/logs"
+RUN_USER="${SUDO_USER:-$(whoami)}"
+ACTION="${1:-}"
 
 echo "========================================================================"
-echo "  Binance US ETF v2.0 — 服务器部署初始化"
-echo "  项目目录: ${PROJECT_DIR}"
+echo "  Binance US ETF v2.2 — 服务器部署初始化"
+echo "  项目目录: ${PROJECT_DIR} | 运行用户: ${RUN_USER}"
 echo "========================================================================"
 
 # 1. 基础系统包检查（Ubuntu / Debian）
@@ -25,14 +31,22 @@ if command -v apt-get >/dev/null 2>&1; then
   sudo apt-get install -y -qq python3 python3-venv python3-pip tzdata curl >/dev/null
 fi
 
-# 2. 验证服务器到币安 API 连通性
-echo "[2/4] 验证服务器直连 api.binance.com..."
-HTTP_CODE="$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://api.binance.com/api/v3/time || echo '000')"
+# 2. 验证服务器到币安 API 连通性（自动沿用 .env 中的 PROXY_URL 与 BINANCE_BASE_URL）
+echo "[2/4] 验证服务器连接币安 API..."
+BINANCE_BASE="https://api.binance.com"
+CURL_PROXY_ARGS=()
+if [ -f "${ENV_FILE}" ]; then
+  ENV_BASE="$(grep -E '^BINANCE_BASE_URL=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- | tr -d '\r"' || true)"
+  ENV_PROXY="$(grep -E '^PROXY_URL=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- | tr -d '\r"' || true)"
+  if [ -n "${ENV_BASE}" ]; then BINANCE_BASE="${ENV_BASE%/}"; fi
+  if [ -n "${ENV_PROXY}" ]; then CURL_PROXY_ARGS=(--proxy "${ENV_PROXY}"); fi
+fi
+HTTP_CODE="$(curl -s -m 8 "${CURL_PROXY_ARGS[@]}" -o /dev/null -w '%{http_code}' "${BINANCE_BASE}/api/v3/time" || echo '000')"
 if [ "${HTTP_CODE}" != "200" ]; then
-  echo "❌ 警告：api.binance.com 返回 HTTP=${HTTP_CODE}（非 200），请确认服务器所在地区未被限制！"
+  echo "❌ 警告：${BINANCE_BASE} 返回 HTTP=${HTTP_CODE}（非 200），请确认服务器所在地区或 .env 中 PROXY_URL！"
   exit 1
 fi
-echo "  ✅ 币安 API 直连正常 (HTTP=200)"
+echo "  ✅ 币安 API 连通正常 (${BINANCE_BASE} HTTP=200)"
 
 # 3. 创建 Python 虚拟环境并安装依赖
 echo "[3/4] 初始化 Python 虚拟环境并安装依赖..."
@@ -45,47 +59,126 @@ echo "  ✅ Python 依赖安装完成"
 
 # 4. 初始化 .env 与日志目录
 echo "[4/4] 准备 .env 与日志目录..."
-mkdir -p "${CRON_LOG_DIR}"
+mkdir -p "${LOG_DIR}"
 if [ ! -f "${ENV_FILE}" ]; then
   cp "${SCRIPT_DIR}/.env.example" "${ENV_FILE}"
   chmod 600 "${ENV_FILE}"
-  echo "  ✅ 已生成 ${ENV_FILE}（权限已锁定为 600，仅当前用户可读）"
+  echo "  ✅ 已生成 ${ENV_FILE}（权限已锁定为 600）"
 else
   chmod 600 "${ENV_FILE}"
   echo "  ℹ️  ${ENV_FILE} 已存在（保持原样未覆盖）"
 fi
+if [ "$(id -u)" -eq 0 ] && [ "${RUN_USER}" != "root" ]; then
+  chown "${RUN_USER}:${RUN_USER}" "${ENV_FILE}"
+  chown -R "${RUN_USER}:${RUN_USER}" "${LOG_DIR}" "${VENV_DIR}"
+fi
 
-# 可选：安装自动适配美东夏/冬令时的 crontab（默认强锁 --dry-run，绝不自动开实盘！）
-if [ "${1:-}" = "--install-cron" ]; then
+_clean_legacy_crontab_for_user() {
+  local TARGET_USER="$1"
+  local MARKER_BEGIN="# >>> BINANCE_US_ETF_V2_BEGIN >>>"
+  local MARKER_END="# <<< BINANCE_US_ETF_V2_END <<<"
+  if command -v crontab >/dev/null 2>&1; then
+    local EXISTING
+    EXISTING="$(sudo crontab -u "${TARGET_USER}" -l 2>/dev/null || true)"
+    if printf '%s' "${EXISTING}" | grep -q "${MARKER_BEGIN}"; then
+      printf '%s\n' "${EXISTING}" | awk "/${MARKER_BEGIN}/{flag=1;next}/${MARKER_END}/{flag=0;next}!flag" | sudo crontab -u "${TARGET_USER}" -
+      echo "  🧹 已清理用户 ${TARGET_USER} 的旧版 crontab（防止旧 CRON_TZ 与 systemd timer 冲突）"
+    fi
+  fi
+}
+
+_install_systemd_timers() {
+  local EXEC_FLAG="$1"  # --dry-run 或 --live
   echo ""
-  echo "[安装定时任务] 正在写入自动适配美东夏/冬令时的 crontab（安全 --dry-run 模式）..."
-  MARKER_BEGIN="# >>> BINANCE_US_ETF_V2_BEGIN >>>"
-  MARKER_END="# <<< BINANCE_US_ETF_V2_END <<<"
+  echo "[安装 systemd 定时任务] 校验 America/New_York 时区日历支持（模式: ${EXEC_FLAG}）..."
 
-  EXISTING_CRON="$(crontab -l 2>/dev/null || true)"
-  CLEANED_CRON="$(printf '%s\n' "${EXISTING_CRON}" | awk "/${MARKER_BEGIN}/{flag=1;next}/${MARKER_END}/{flag=0;next}!flag")"
+  if ! command -v systemctl >/dev/null 2>&1 || ! command -v systemd-analyze >/dev/null 2>&1; then
+    echo "❌ 当前环境未检测到 systemd，无法安装原生美东时区 timer！"
+    exit 1
+  fi
 
-  NEW_BLOCK=$(cat <<EOF
-${MARKER_BEGIN}
-CRON_TZ=America/New_York
-# 每周六美东 09:00（周五美股收盘且第三方复权日线完全落盘后）生成下周一计划并推送通知
-0 9 * * 6 cd ${PROJECT_DIR} && ${VENV_DIR}/bin/python ${SCRIPT_DIR}/live_bot.py --mode signal >> ${CRON_LOG_DIR}/cron_signal.log 2>&1
-# 每周一/周二美东 09:38（常规盘开盘 8 分钟后；周一休市自动顺延周二，正常周二会被幂等锁跳过）
-# ⚠️ 默认使用 --dry-run 安全模拟！确认演练无误后，手动用 crontab -e 改为 --live
-38 9 * * 1,2 cd ${PROJECT_DIR} && ${VENV_DIR}/bin/python ${SCRIPT_DIR}/live_bot.py --mode execute --dry-run >> ${CRON_LOG_DIR}/cron_execute.log 2>&1
-${MARKER_END}
+  systemd-analyze calendar "Sat *-*-* 09:00:00 America/New_York" >/dev/null
+  systemd-analyze calendar "Mon,Tue *-*-* 09:38:00 America/New_York" >/dev/null
+  systemd-analyze calendar "Mon,Tue *-*-* 10:15:00 America/New_York" >/dev/null
+
+  _clean_legacy_crontab_for_user "${RUN_USER}"
+
+  # 确保运行目录、.env 与日志目录均归属 RUN_USER（避免 sudo bash 安装后服务无权读取 .env）
+  sudo chown "${RUN_USER}:${RUN_USER}" "${ENV_FILE}"
+  sudo chown -R "${RUN_USER}:${RUN_USER}" "${LOG_DIR}"
+
+  # 1) 周六信号服务与定时器（Persistent=true：重启停机后自动补跑）
+  sudo tee /etc/systemd/system/binance-us-etf-signal.service >/dev/null <<EOF
+[Unit]
+Description=Binance US ETF v2.2 Weekly Signal Generator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+WorkingDirectory=${PROJECT_DIR}
+ExecStart=/bin/bash -lc 'exec "${VENV_DIR}/bin/python" "${SCRIPT_DIR}/live_bot.py" --mode signal >> "${LOG_DIR}/cron_signal.log" 2>&1'
 EOF
-)
 
-  printf '%s\n%s\n' "${CLEANED_CRON}" "${NEW_BLOCK}" | sed '/^[[:space:]]*$/N;/^\n$/D' | crontab -
-  echo "  ✅ crontab 已安装！当前定时任务："
-  crontab -l
+  sudo tee /etc/systemd/system/binance-us-etf-signal.timer >/dev/null <<EOF
+[Unit]
+Description=Run Binance US ETF v2.2 Signal every Saturday 09:00 America/New_York
+
+[Timer]
+OnCalendar=Sat *-*-* 09:00:00 America/New_York
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  # 2) 周一/周二执行服务与定时器（09:38 主跑 + 10:15 窗口内自动补跑；周一已完成则后续静默跳过）
+  sudo tee /etc/systemd/system/binance-us-etf-execute.service >/dev/null <<EOF
+[Unit]
+Description=Binance US ETF v2.2 Execution Bot (${EXEC_FLAG})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+WorkingDirectory=${PROJECT_DIR}
+ExecStart=/bin/bash -lc 'exec "${VENV_DIR}/bin/python" "${SCRIPT_DIR}/live_bot.py" --mode execute ${EXEC_FLAG} >> "${LOG_DIR}/cron_execute.log" 2>&1'
+EOF
+
+  sudo tee /etc/systemd/system/binance-us-etf-execute.timer >/dev/null <<EOF
+[Unit]
+Description=Run Binance US ETF v2.2 Execute Mon/Tue 09:38 & 10:15 America/New_York (${EXEC_FLAG})
+
+[Timer]
+OnCalendar=Mon,Tue *-*-* 09:38:00 America/New_York
+OnCalendar=Mon,Tue *-*-* 10:15:00 America/New_York
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now binance-us-etf-signal.timer binance-us-etf-execute.timer
+
+  echo "  ✅ systemd 美东时区定时任务已生效！下次触发时间预览："
+  systemctl list-timers --no-pager 'binance-us-etf-*'
+}
+
+if [ "${ACTION}" = "--install-cron" ] || [ "${ACTION}" = "--install-timer" ]; then
+  _install_systemd_timers "--dry-run"
+elif [ "${ACTION}" = "--enable-live" ]; then
+  _install_systemd_timers "--live"
 fi
 
 echo ""
 echo "========================================================================"
-echo "✅ 部署初始化完成！接下来请按顺序操作："
-echo "  1) 编辑密钥与通知：nano ${ENV_FILE}"
-echo "  2) 跑只读探路体检：${VENV_DIR}/bin/python ${SCRIPT_DIR}/probe_binance.py"
-echo "  3) 确认无误后安装定时任务：bash ${SCRIPT_DIR}/deploy_setup.sh --install-cron"
+echo "✅ 完成！常用命令："
+echo "  1) 安装/重置为安全模拟定时任务：bash binance_us_live/deploy_setup.sh --install-cron"
+echo "  2) 确认无误后切换为实盘定时任务：bash binance_us_live/deploy_setup.sh --enable-live"
+echo "  3) 查看下次美东精准触发时间：    systemctl list-timers 'binance-us-etf-*'"
 echo "========================================================================"

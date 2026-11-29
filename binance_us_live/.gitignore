@@ -1,7 +1,9 @@
 # 严格禁止提交真实 API 密钥与本地运行态文件
 .env
 state.json
+state.json.tmp
 pending_plan.json
+.live_bot.lock
 logs/
 __pycache__/
 *.pyc

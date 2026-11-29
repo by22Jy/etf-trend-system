@@ -7,6 +7,8 @@ from __future__ import annotations
 from typing import Dict, Optional
 import requests
 
+MAX_BODY_CHARS = 8000  # 防止极端长异常文本超出飞书/企微单条消息体上限被拒
+
 
 def _is_feishu_webhook(url: str) -> bool:
     u = url.lower()
@@ -19,13 +21,12 @@ def _is_feishu_webhook(url: str) -> bool:
 
 
 def _pick_card_template(title: str, body: str) -> str:
-    """根据标题/内容自动选择飞书卡片顶栏颜色：red(异常/拦截) / green(实盘成功) / orange(提示) / blue(常规报告)。"""
     text = f"{title}\n{body}"
-    if any(k in text for k in ("异常", "中止", "失败", "报错")):
+    if any(k in text for k in ("异常", "中止", "失败", "报错", "阻断")):
         return "red"
     if "护栏" in text and "拦截" in text:
         return "orange"
-    if "实盘" in title and "DRY_RUN" not in title:
+    if "实盘" in title and "DRY_RUN" not in title and "模拟" not in title:
         return "green"
     return "blue"
 
@@ -40,12 +41,14 @@ def send_webhook(
 ) -> bool:
     """
     发送结构化执行报告或风控告警。
-    - 飞书：自动发送带彩色顶栏与 Markdown 排版的交互卡片（手机端阅读体验清晰丰富）；
+    - 飞书：发送彩色顶栏 + Markdown + 原生分割线的交互卡片（超长自动安全截断）；
     - 企业微信 / Telegram：发送清晰纯文本；
-    - 严格校验返回 JSON 业务状态码（杜绝 HTTP 200 假成功）。
+    - 严格校验返回 JSON 业务状态码；已知 JSON 渠道若返回非 JSON 判定为失败。
     """
     if not webhook_url:
         return False
+
+    safe_body = body if len(body) <= MAX_BODY_CHARS else (body[:MAX_BODY_CHARS] + "\n...（内容过长已截断，详见服务器日志）")
 
     try:
         is_feishu = _is_feishu_webhook(webhook_url)
@@ -53,9 +56,9 @@ def send_webhook(
         is_tg = "api.telegram.org" in webhook_url.lower()
 
         if is_feishu:
-            color = template or _pick_card_template(title, body)
+            color = template or _pick_card_template(title, safe_body)
             elements = []
-            sections = body.split("\n---\n")
+            sections = safe_body.split("\n---\n")
             for idx, sec in enumerate(sections):
                 sec_clean = sec.strip()
                 if sec_clean:
@@ -72,40 +75,50 @@ def send_webhook(
                 "card": {
                     "config": {"wide_screen_mode": True},
                     "header": {
-                        "title": {"tag": "plain_text", "content": title},
+                        "title": {"tag": "plain_text", "content": title[:120]},
                         "template": color,
                     },
                     "elements": elements,
                 },
             }
         elif is_wecom:
-            payload = {"msgtype": "text", "text": {"content": f"【{title}】\n{body}"}}
+            payload = {"msgtype": "text", "text": {"content": f"【{title}】\n{safe_body}"}}
         elif is_tg:
-            payload = {"text": f"【{title}】\n{body}"}
+            payload = {"text": f"【{title}】\n{safe_body}"}
         else:
-            payload = {"title": title, "text": f"【{title}】\n{body}"}
+            payload = {"title": title, "text": f"【{title}】\n{safe_body}"}
 
         resp = requests.post(webhook_url, json=payload, proxies=proxies, timeout=timeout)
         if not (200 <= resp.status_code < 300):
             print(f"[Webhook 推送失败] HTTP {resp.status_code}: {resp.text[:300]}")
             return False
 
+        known_json_channel = is_feishu or is_wecom or is_tg
         try:
             data = resp.json()
         except Exception:
+            if known_json_channel:
+                print(f"[Webhook 推送失败] 预期 JSON 响应却收到非 JSON 内容: {resp.text[:200]}")
+                return False
             return True
 
-        if is_feishu and isinstance(data, dict):
-            code = data.get("code", data.get("StatusCode", 0))
+        if not isinstance(data, dict):
+            if known_json_channel:
+                print(f"[Webhook 推送失败] 响应 JSON 非对象: {str(data)[:200]}")
+                return False
+            return True
+
+        if is_feishu:
+            code = data.get("code", data.get("StatusCode"))
             if code != 0:
                 print(f"[飞书推送被拒] code={code}, msg={data.get('msg') or data.get('StatusMessage') or data}")
                 return False
-        elif is_wecom and isinstance(data, dict):
-            if data.get("errcode", 0) != 0:
+        elif is_wecom:
+            if data.get("errcode") != 0:
                 print(f"[企微推送被拒] errcode={data.get('errcode')}, errmsg={data.get('errmsg')}")
                 return False
-        elif is_tg and isinstance(data, dict):
-            if data.get("ok") is False:
+        elif is_tg:
+            if data.get("ok") is not True:
                 print(f"[Telegram 推送被拒] {data}")
                 return False
 
