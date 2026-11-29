@@ -537,7 +537,7 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str)
     with open(PENDING_PLAN_FILE, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=2)
 
-    # 7. 打印终端清单 + 审计日志 + Webhook 推送
+    # 7. 打印终端清单 + 审计日志 + 富信息飞书卡片推送
     print("\n" + "-" * 98)
     print(
         f"  总资产估值: {BOLD}${total_equity:,.2f}{RESET} | 持仓: ${total_pos_val:,.2f} | "
@@ -547,15 +547,26 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str)
     print(tabulate(pd.DataFrame(rows), headers="keys", tablefmt="github", showindex=False))
 
     print(f"\n{BOLD}📋 已生成下周一执行计划 -> {PENDING_PLAN_FILE}{RESET}")
+    rebal_label = "开启（本月首个评估周五，偏离>5%调仓）" if is_first_friday else "关闭（普通周五，仅买卖/止损）"
+    pos_pct = (total_pos_val / total_equity * 100.0) if total_equity > 0 else 0.0
+    summary_lines = [
+        f"**📅 信号基准日**：`{plan['signal_date']}`（计划号 `{plan['plan_id']}`）",
+        f"**💰 账户快照**：总资产 **${total_equity:,.2f}** ｜ 持仓 ${total_pos_val:,.2f}（{pos_pct:.1f}%）｜ 可用 USDC **${cash_usd:,.2f}**",
+        f"**🔁 月度调仓**：{rebal_label}",
+        "---",
+        "**📊 4 只标的逐项体检**：",
+    ]
+    for r in rows:
+        summary_lines.append(
+            f"• **{r['标的']}**｜收 `{r['最新收盘(USD)']}`｜{r['MA200±2%位置']}｜ATR `{r['4.5×ATR止损价']}`｜"
+            f"冷静 `{r['冷静期']}`｜权重 `{r['当前权重']} → {r['目标权重']}`｜**{r['决策']}**"
+        )
+    summary_lines.append("---")
     if not intents:
         print(f"  {GREEN}✅ 本周无任何买卖操作指令。{RESET}")
-        summary_lines = [f"信号日期: {plan['signal_date']}", f"总资产: ${total_equity:,.2f}", "指令: 本周无操作，保持现状。"]
+        summary_lines.append("**🎯 下周一操作计划**：✅ 本周无任何买卖操作，保持现状即可。")
     else:
-        summary_lines = [
-            f"信号日期: {plan['signal_date']}",
-            f"总资产: ${total_equity:,.2f} (可用USDC: ${cash_usd:,.2f})",
-            f"拟执行指令共 {len(intents)} 笔：",
-        ]
+        summary_lines.append(f"**🎯 下周一操作计划（共 {len(intents)} 笔）**：")
         for i, it in enumerate(intents, 1):
             w_pct = float(it.get("target_weight", 0.0)) * 100.0
             line = (
@@ -563,7 +574,10 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str)
                 f"目标占比 {w_pct:.1f}% (当前估值约 ${it['target_usd']:,.2f}) — {it['reason']}"
             )
             print(line)
-            summary_lines.append(line)
+            summary_lines.append(
+                f"{i}. **[{it['side']}] {it['symbol']} {it['name']}**：目标占比 **{w_pct:.1f}%**（按当前余额约 `${it['target_usd']:,.2f}`）\n"
+                f"   └ 理由：{it['reason']}"
+            )
 
     append_audit(
         run_id=run_id,
@@ -574,9 +588,10 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str)
     )
     pushed = send_webhook(
         settings.webhook_url,
-        title="美股ETF v2.0 周五信号计划",
+        title=f"📡 美股ETF v2.0 周五信号报告 ({plan['signal_date']})",
         body="\n".join(summary_lines),
         proxies=settings.proxies,
+        template="blue",
     )
     if settings.webhook_url:
         print(f"  [Webhook 通知] {'✅ 已推送' if pushed else '⚠️ 推送失败'}")
@@ -773,12 +788,25 @@ def run_execute_mode(
     # -------------------------------------------------------------------------
     sell_intents = [x for x in intents if x["side"] == "SELL"]
     buy_intents = [x for x in intents if x["side"] == "BUY"]
+    now_bj_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+    now_et_str = now_et.strftime("%Y-%m-%d %H:%M")
+    hold_summary = (
+        ", ".join(f"{s}:{decimal_to_plain_str(q)}" for s, q in live_holdings.items() if q > Decimal("1e-9"))
+        or "全空仓 (0)"
+    )
     audit_summary_lines: List[str] = [
-        f"模式: {mode_tag} | 周次: {week_key} | 信号日: {plan['signal_date']}",
-        f"账户可用 USDC ({settings.wallet_type}): ${free_usdc:,.2f}",
+        f"**🕒 运行时间**：北京 `{now_bj_str}` ｜ 美东 `{now_et_str} ET`",
+        f"**📋 计划信息**：`{plan['plan_id']}`（信号日 `{plan['signal_date']}`，周次 `{week_key}`，指令 `{len(intents)}` 笔）",
+        f"**💰 币安实时账户**：`{settings.wallet_type}` 可用 USDC **${free_usdc:,.2f}** ｜ 当前持仓 `{hold_summary}`",
+        "---",
+        "**🛡️ 6 道安全护栏体检**：",
+        f"• 护栏1 常规盘锁：{'✅ 通过' if rth_ok else '❌ 未通过'}（{rth_msg}）",
+        f"• 护栏2 幂等防重：{'❌ 本周已执行' if week_already_done else '✅ 本周未执行'} ｜ 计划新鲜度：{'❌ 过期' if plan_too_stale else '✅ 正常'}",
+        f"• 护栏3 限价点差：仅 LIMIT (RTH/DAY)，买=卖一×1.002 / 卖=买一×0.998，点差 > `{EXEC_SPREAD_BLOCK_PCT*100:.1f}%` 熔断",
+        f"• 护栏4 资金熔断：单笔上限 `${settings.max_order_usd:,.0f}` ｜ 总买入上限 `${settings.max_total_order_usd:,.0f}`",
+        "---",
+        "**🎯 逐笔盘口与执行结果**：",
     ]
-    if (not is_live) and (not rth_ok):
-        audit_summary_lines.append(f"[护栏1状态] 当前非周一常规盘(RTH)，若为实盘将直接拦截")
     executed_any_live_order = False
 
     if sell_intents:
@@ -966,7 +994,10 @@ def run_execute_mode(
                     run_id, mode_tag, "GUARDRAIL_SPREAD", "BLOCKED", msg,
                     symbol=sym, side="BUY", spread_pct=f"{spread*100:.3f}%",
                 )
-                audit_summary_lines.append(f"[护栏3拦截] {msg}")
+                audit_summary_lines.append(
+                    f"• 🛑 **[BUY] {sym} 被护栏3拦截**：实时盘口 Bid=`${bid:.2f}` / Ask=`${ask:.2f}`，"
+                    f"点差 **`{spread*100:.3f}%`** > `{EXEC_SPREAD_BLOCK_PCT*100:.1f}%`，已暂停买入"
+                )
                 continue
 
             limit_px_str = format_limit_price(ask * Decimal(str(1.0 + LIMIT_BUY_SLIPPAGE)), "BUY")
@@ -1014,7 +1045,11 @@ def run_execute_mode(
                     symbol=sym, side="BUY", quantity=qty_str, limit_price=limit_px_str,
                     notional_usd=f"{notional:.2f}", spread_pct=f"{spread*100:.3f}%",
                 )
-                audit_summary_lines.append(f"[模拟买] {sym} qty={qty_str} @ ${limit_px_str} (${notional:,.2f})")
+                audit_summary_lines.append(
+                    f"• 🟢 **[模拟买] {sym} LIMIT BUY**：数量 `{qty_str}` 股 @ 限价 `${limit_px_str}`"
+                    f"（预计 **${notional:,.2f}**）\n"
+                    f"  └ 实时盘口 Bid=`${bid:.2f}` / Ask=`${ask:.2f}`（点差 `{spread*100:.3f}%`）｜{it['reason']}"
+                )
             else:
                 assert client is not None
                 cid = f"v2b_{uuid.uuid4().hex[:30]}"

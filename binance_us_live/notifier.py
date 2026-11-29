@@ -1,5 +1,5 @@
 """
-消息推送通知模块 — 自动识别飞书(含 larkoffice / larksuite / feishu) / 企业微信 / Telegram Bot
+消息推送通知模块 — 飞书交互卡片（含 larkoffice / larksuite / feishu）/ 企业微信 / Telegram Bot
 """
 
 from __future__ import annotations
@@ -18,43 +18,78 @@ def _is_feishu_webhook(url: str) -> bool:
     )
 
 
+def _pick_card_template(title: str, body: str) -> str:
+    """根据标题/内容自动选择飞书卡片顶栏颜色：red(异常/拦截) / green(实盘成功) / orange(提示) / blue(常规报告)。"""
+    text = f"{title}\n{body}"
+    if any(k in text for k in ("异常", "中止", "失败", "报错")):
+        return "red"
+    if "护栏" in text and "拦截" in text:
+        return "orange"
+    if "实盘" in title and "DRY_RUN" not in title:
+        return "green"
+    return "blue"
+
+
 def send_webhook(
     webhook_url: str,
     title: str,
     body: str,
     proxies: Optional[Dict[str, str]] = None,
     timeout: int = 10,
+    template: Optional[str] = None,
 ) -> bool:
     """
-    发送执行摘要或风控告警。
-    - 若 webhook_url 为空，安全跳过并返回 False（不阻塞主流程）；
-    - 自动适配飞书（feishu.cn / larkoffice.com / larksuite.com）、企业微信、Telegram Bot API；
-    - 严格校验返回 JSON 业务状态码（避免飞书 HTTP 200 但业务码非 0 的“假成功”）。
+    发送结构化执行报告或风控告警。
+    - 飞书：自动发送带彩色顶栏与 Markdown 排版的交互卡片（手机端阅读体验清晰丰富）；
+    - 企业微信 / Telegram：发送清晰纯文本；
+    - 严格校验返回 JSON 业务状态码（杜绝 HTTP 200 假成功）。
     """
     if not webhook_url:
         return False
 
-    full_text = f"【{title}】\n{body}"
     try:
         is_feishu = _is_feishu_webhook(webhook_url)
         is_wecom = "qyapi.weixin.qq.com" in webhook_url.lower()
         is_tg = "api.telegram.org" in webhook_url.lower()
 
         if is_feishu:
-            payload = {"msg_type": "text", "content": {"text": full_text}}
+            color = template or _pick_card_template(title, body)
+            elements = []
+            sections = body.split("\n---\n")
+            for idx, sec in enumerate(sections):
+                sec_clean = sec.strip()
+                if sec_clean:
+                    elements.append(
+                        {
+                            "tag": "div",
+                            "text": {"tag": "lark_md", "content": sec_clean},
+                        }
+                    )
+                if idx < len(sections) - 1:
+                    elements.append({"tag": "hr"})
+            payload = {
+                "msg_type": "interactive",
+                "card": {
+                    "config": {"wide_screen_mode": True},
+                    "header": {
+                        "title": {"tag": "plain_text", "content": title},
+                        "template": color,
+                    },
+                    "elements": elements,
+                },
+            }
         elif is_wecom:
-            payload = {"msgtype": "text", "text": {"content": full_text}}
+            payload = {"msgtype": "text", "text": {"content": f"【{title}】\n{body}"}}
         elif is_tg:
-            payload = {"text": full_text}
+            payload = {"text": f"【{title}】\n{body}"}
         else:
-            payload = {"title": title, "text": full_text}
+            payload = {"title": title, "text": f"【{title}】\n{body}"}
 
         resp = requests.post(webhook_url, json=payload, proxies=proxies, timeout=timeout)
         if not (200 <= resp.status_code < 300):
             print(f"[Webhook 推送失败] HTTP {resp.status_code}: {resp.text[:300]}")
             return False
 
-        # 严格校验业务返回码（飞书/企微在签名错误、关键词不匹配、格式错误时仍会返回 HTTP 200）
         try:
             data = resp.json()
         except Exception:
