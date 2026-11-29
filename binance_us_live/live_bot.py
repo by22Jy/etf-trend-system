@@ -415,11 +415,15 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str)
         try:
             client = BinanceStocksClient(settings)
             bal = client.get_funding_usdc_balance()
+            earn_pos = client.get_simple_earn_usdc_position()
+            earn_usdc_val = float(earn_pos.get("total_amount") or 0.0)
             detailed_pos = client.reconstruct_equity_positions_detailed(target_symbols=symbols)
-            cash_usd = float(bal["total"])  # 总权益包含 free + locked + freeze
+            cash_usd = float(bal["total"]) + earn_usdc_val  # 总现金包含 CARD(free+locked+freeze) + 活期理财 USDC
             live_holdings = {s: (detailed_pos[s]["shares"] if s in detailed_pos else Decimal("0")) for s in symbols}
             account_sync_ok = True
-            data_source_note = f"币安真实账户 (CARD free=${bal['free']:,.2f}, total=${bal['total']:,.2f} + 严格历史重建持仓)"
+            data_source_note = (
+                f"币安真实账户 (CARD=${bal['total']:,.2f} + 活期USDC=${earn_usdc_val:,.2f} + 严格历史重建持仓)"
+            )
             for s in symbols:
                 pos_rec = state["positions"][s]
                 qty = live_holdings[s]
@@ -1323,6 +1327,8 @@ def run_execute_mode(
     rules_map: Dict[str, dict] = {}
     free_usdc = Decimal(str(state.get("sim_cash_usd", settings.sim_init_cash_usd)))
     total_usdc = free_usdc
+    earn_usdc = Decimal("0")
+    earn_product_id = "USDC001"
     live_holdings: Dict[str, Decimal] = {
         s: Decimal(str(state["positions"][s].get("shares") or "0")) for s in symbols
     }
@@ -1384,13 +1390,16 @@ def run_execute_mode(
         bal = client.get_funding_usdc_balance()
         free_usdc = bal["free"]
         total_usdc = bal["total"]
+        earn_pos = client.get_simple_earn_usdc_position()
+        earn_usdc = Decimal(str(earn_pos.get("total_amount") or "0"))
+        earn_product_id = str(earn_pos.get("product_id") or "USDC001")
         # 单次全量持仓重建（避免在循环中重复拉取 4 遍触发限频）
         reconstructed_once = client.reconstruct_equity_holdings(target_symbols=symbols)
         live_holdings = {s: reconstructed_once.get(s, Decimal("0")) for s in symbols}
         rules_map = client.get_symbol_rules_map()
         print(
-            f"\n  ✅ 币安实时状态 | CARD 可用 free=${free_usdc:,.2f}, 总计(含在途)=${total_usdc:,.2f} | "
-            f"未成交挂单: {len(open_orders)} 笔"
+            f"\n  ✅ 币安实时状态 | CARD free=${free_usdc:,.2f}, total=${total_usdc:,.2f} | "
+            f"活期理财 USDC=${earn_usdc:,.2f} | 未成交挂单: {len(open_orders)} 笔"
         )
 
     if use_mock and not base_intents and not is_first_friday:
@@ -1403,24 +1412,27 @@ def run_execute_mode(
     )
     audit_summary_lines.extend(
         [
-            f"**💰 执行前账户**：`CARD` 可用 **${free_usdc:,.2f}**（总计 `${total_usdc:,.2f}`）｜ 持仓 `{hold_summary}`",
+            f"**💰 执行前账户**：`CARD` 可用 **${free_usdc:,.2f}**（总计 `${total_usdc:,.2f}`）｜ 活期 USDC **${earn_usdc:,.2f}** ｜ 持仓 `{hold_summary}`",
             "---",
             "**🛡️ 6 道安全护栏体检**：",
             f"• 护栏1 常规盘锁：{'✅ 通过' if rth_ok else '❌ 未通过'}（{rth_msg}）",
             f"• 护栏2 幂等对账：✅ 已完成全局对账 ｜ 计划有效：{'✅' if plan_valid_live else '❌ 降级/非周五'}",
             f"• 护栏3 限价点差：仅 LIMIT (RTH/DAY)，点差 > `{EXEC_SPREAD_BLOCK_PCT*100:.1f}%` 熔断",
             f"• 护栏4 资金熔断：单笔买入上限 `${settings.max_order_usd:,.0f}` ｜ 总买入上限 `${settings.max_total_order_usd:,.0f}`",
+            f"• 💰 活期自动吃息：`{'开启 (USDC001)' if settings.auto_earn_idle_usdc else '关闭'}`",
             "---",
             "**🎯 逐笔盘口与执行结果**：",
         ]
     )
 
     def _sync_live_account_once() -> None:
-        nonlocal free_usdc, total_usdc, live_holdings
+        nonlocal free_usdc, total_usdc, earn_usdc, live_holdings
         if is_live and client is not None:
             b = client.get_funding_usdc_balance()
             free_usdc = b["free"]
             total_usdc = b["total"]
+            ep = client.get_simple_earn_usdc_position()
+            earn_usdc = Decimal(str(ep.get("total_amount") or "0"))
             rec_map = client.reconstruct_equity_holdings(target_symbols=symbols)
             live_holdings = {s: rec_map.get(s, Decimal("0")) for s in symbols}
 
@@ -1465,7 +1477,7 @@ def run_execute_mode(
                 px = ref_closes.get(s, 0.0)
             prices[s] = px
             pos_vals[s] = float(q) * px
-        eff_cash = max(float(total_usdc), sold_proceeds_floor)
+        eff_cash = max(float(total_usdc), sold_proceeds_floor) + float(earn_usdc)
         return eff_cash + sum(pos_vals.values()), pos_vals, prices
 
     def _run_sell_task(
@@ -1827,8 +1839,60 @@ def run_execute_mode(
             for r in plan_exec.values()
             if isinstance(r, dict) and r.get("side") == "BUY"
         )
-        spendable_usd = float(free_usdc) * (1.0 - BUY_FEE_RESERVE_RATIO)
         total_desired_buy = sum(float(b["target_usd"]) for b in buy_tasks)
+
+        # 若开启活期自动吃息且资金钱包可用 USDC 不足本次买入，先从 Simple Earn 精确秒级赎回差额到 CARD！
+        if settings.auto_earn_idle_usdc and earn_usdc > Decimal("0") and total_desired_buy > 1e-6:
+            max_headroom = max(0.0, settings.max_total_order_usd - already_bought_usd)
+            target_cash_need = min(total_desired_buy, max_headroom) / max(1e-6, (1.0 - BUY_FEE_RESERVE_RATIO))
+            if float(free_usdc) < target_cash_need:
+                raw_shortfall = target_cash_need - float(free_usdc) + 1.0  # 多留 $1 防小数舍入差
+                shortfall = min(earn_usdc, Decimal(str(round(raw_shortfall, 2))))
+                if shortfall >= Decimal("0.01"):
+                    if not is_live:
+                        print(f"  [DRY-RUN 拟活期赎回] 将从 {earn_product_id} 秒级赎回 ${shortfall:,.2f} USDC -> CARD 资金钱包")
+                        audit_summary_lines.append(f"• 💧 **[模拟活期赎回]** 从 `{earn_product_id}` 赎回 `${shortfall:,.2f}` USDC → `CARD`")
+                        free_usdc += shortfall
+                        total_usdc += shortfall
+                        earn_usdc = max(Decimal("0"), earn_usdc - shortfall)
+                    else:
+                        assert client is not None
+                        try:
+                            redeem_all_flag = shortfall >= earn_usdc - Decimal("0.05")
+                            pre_free = free_usdc
+                            client.redeem_simple_earn_usdc(
+                                amount_usd=None if redeem_all_flag else shortfall,
+                                product_id=earn_product_id,
+                                redeem_all=redeem_all_flag,
+                            )
+                            print(f"  💧 [实盘活期赎回] 已申请从 {earn_product_id} 赎回 ${shortfall:,.2f} USDC -> CARD，等待秒级到账...")
+                            # 轮询最多 15 秒等待资金到账 CARD free
+                            deadline = time.time() + 15
+                            while time.time() < deadline:
+                                b_now = client.get_funding_usdc_balance()
+                                free_usdc = b_now["free"]
+                                total_usdc = b_now["total"]
+                                if free_usdc >= pre_free + shortfall * Decimal("0.98"):
+                                    break
+                                time.sleep(2.0)
+                            ep_now = client.get_simple_earn_usdc_position()
+                            earn_usdc = Decimal(str(ep_now.get("total_amount") or "0"))
+                            print(f"     -> 活期赎回到账完成 | CARD free=${free_usdc:,.2f} | 活期剩余=${earn_usdc:,.2f}")
+                            append_audit(
+                                run_id, mode_tag, "EARN_REDEEM", "OK",
+                                f"从 {earn_product_id} 赎回 ${shortfall:,.2f} 到 CARD",
+                                symbol="USDC", side="REDEEM", notional_usd=f"{shortfall:.2f}",
+                            )
+                            audit_summary_lines.append(
+                                f"• 💧 **[活期赎回成功]** `${shortfall:,.2f}` USDC → `CARD`（当前可用 `${free_usdc:,.2f}`）"
+                            )
+                        except Exception as exc:
+                            msg_r = f"从活期 {earn_product_id} 赎回 ${shortfall:,.2f} 失败（将仅用现有 CARD 余额）: {exc}"
+                            print(f"  {RED}⚠️ {msg_r}{RESET}")
+                            append_audit(run_id, mode_tag, "EARN_REDEEM_FAIL", "ERROR", msg_r, symbol="USDC", side="REDEEM")
+                            audit_summary_lines.append(f"• ⚠️ **[活期赎回异常]** {msg_r}")
+
+        spendable_usd = float(free_usdc) * (1.0 - BUY_FEE_RESERVE_RATIO)
         buy_scale = min(1.0, spendable_usd / total_desired_buy) if total_desired_buy > 1e-6 else 0.0
         actual_planned_buy = total_desired_buy * buy_scale
 
@@ -1942,6 +2006,7 @@ def run_execute_mode(
                     f"• 🟢 **[模拟买] {sym} LIMIT BUY**：数量 `{qty_str}` 股 @ `${limit_px_str}`"
                     f"（预计 **${notional:,.2f}**，点差 `{spread*100:.3f}%`）\n  └ {bt['reason']}"
                 )
+                free_usdc = max(Decimal("0"), free_usdc - Decimal(str(round(notional * 1.001, 4))))
             else:
                 assert client is not None
                 res_code, filled_q, _ = _execute_live_order_with_persistence(
@@ -1976,6 +2041,45 @@ def run_execute_mode(
                 if res_code != "DONE":
                     all_intents_completed = False
 
+    # -------------------------------------------------------------------------
+    # 阶段四（尾声）：将闲置 CARD USDC 自动存入币安活期理财 USDC001 吃息（非致命，绝不影响股票状态）
+    # -------------------------------------------------------------------------
+    if settings.auto_earn_idle_usdc:
+        if is_live and client is not None:
+            try:
+                b_end = client.get_funding_usdc_balance()
+                free_usdc = b_end["free"]
+            except Exception:
+                pass
+        idle_to_park = free_usdc - Decimal(str(settings.earn_keep_cash_buffer_usd))
+        if idle_to_park >= Decimal(str(settings.earn_min_subscribe_usd)):
+            park_q = idle_to_park.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+            if not is_live:
+                print(f"\n  [DRY-RUN 拟活期存入] 交易结束后将闲置 ${park_q:,.2f} USDC 从 CARD 存入活期 {earn_product_id} 吃息")
+                audit_summary_lines.append(f"• 💰 **[模拟活期存入]** 闲置 `${park_q:,.2f}` USDC → `{earn_product_id}`")
+            elif client is not None:
+                try:
+                    prod = client.get_simple_earn_usdc_product()
+                    if prod.get("can_purchase") and not prod.get("is_sold_out") and park_q >= prod["min_purchase"]:
+                        client.subscribe_simple_earn_usdc(park_q, product_id=prod["product_id"])
+                        apr_pct = float(prod.get("total_top_apr", 0.0)) * 100.0
+                        print(f"\n  💰 [实盘活期存入] 已将闲置 ${park_q:,.2f} USDC 存入 {prod['product_id']}（前5000U综合年化约 {apr_pct:.2f}%）")
+                        append_audit(
+                            run_id, mode_tag, "EARN_SUBSCRIBE", "OK",
+                            f"存入 {prod['product_id']} 年化约 {apr_pct:.2f}%",
+                            symbol="USDC", side="SUBSCRIBE", notional_usd=f"{park_q:.2f}",
+                        )
+                        audit_summary_lines.append(
+                            f"• 💰 **[活期自动存入]** `${park_q:,.2f}` USDC → `{prod['product_id']}`（综合年化约 **{apr_pct:.2f}%**）"
+                        )
+                    else:
+                        print(f"\n  ⚠️ 活期产品 {prod.get('product_id')} 当前不可申购/已售罄，闲置资金暂留 CARD。")
+                except Exception as exc:
+                    msg_s = f"闲置 ${park_q:,.2f} 存入活期失败（不影响已完成的股票交易，资金安全留在 CARD）: {exc}"
+                    print(f"\n  {YELLOW}⚠️ {msg_s}{RESET}")
+                    append_audit(run_id, mode_tag, "EARN_SUBSCRIBE_FAIL", "WARN", msg_s, symbol="USDC", side="SUBSCRIBE")
+                    audit_summary_lines.append(f"• ⚠️ **[活期存入跳过]** {msg_s}")
+
     if is_live:
         state["executed_weeks"][week_key] = {
             "status": "COMPLETED" if all_intents_completed else "PARTIAL",
@@ -1987,7 +2091,7 @@ def run_execute_mode(
 
     pushed = send_webhook(
         settings.webhook_url,
-        title=f"{'🚀 美股ETF v2.2 实盘执行报告' if is_live else '🛡️ 美股ETF v2.2 模拟演练报告'} ({week_key})",
+        title=f"{'🚀 美股ETF v2.3 实盘执行报告' if is_live else '🛡️ 美股ETF v2.3 模拟演练报告'} ({week_key})",
         body="\n".join(audit_summary_lines),
         proxies=settings.proxies,
     )
@@ -1997,14 +2101,56 @@ def run_execute_mode(
     print("=" * 98)
 
 
+def run_earn_sweep_mode(settings: RuntimeSettings, is_live: bool, run_id: str) -> None:
+    """独立快捷命令：手动/随时将资金钱包(CARD)里的闲置 USDC 存入币安活期 USDC001 吃息（默认 --dry-run）。"""
+    mode_tag = "earn-sweep:LIVE" if is_live else "earn-sweep:DRY_RUN"
+    print("=" * 98)
+    print(f"{BOLD}{CYAN}💰 Binance Simple Earn — 闲置 USDC 一键存活期 ({mode_tag}){RESET}")
+    print("=" * 98)
+    if not settings.has_credentials:
+        raise RuntimeError("缺少有效的 BINANCE_API_KEY / BINANCE_API_SECRET")
+    client = BinanceStocksClient(settings)
+    bal = client.get_funding_usdc_balance()
+    prod = client.get_simple_earn_usdc_product()
+    pos = client.get_simple_earn_usdc_position()
+    free_usdc = bal["free"]
+    idle = free_usdc - Decimal(str(settings.earn_keep_cash_buffer_usd))
+    park_q = idle.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    apr_pct = float(prod.get("total_top_apr", 0.0)) * 100.0
+
+    print(f"  CARD 可用 USDC: ${free_usdc:,.2f} | 当前活期持仓: ${pos['total_amount']:,.2f}")
+    print(f"  目标产品: {prod['product_id']} | 基础年化 {prod['base_apr']*100:.2f}% + 阶梯加息 {prod['tier_apr']*100:.2f}% = {apr_pct:.2f}%")
+
+    if park_q < Decimal(str(settings.earn_min_subscribe_usd)):
+        print(f"  {YELLOW}⚠️ 可存金额 ${park_q:,.2f} 低于最小阈值 ${settings.earn_min_subscribe_usd:.2f}，跳过。{RESET}")
+        return
+    if not is_live:
+        print(f"  {GREEN}[DRY-RUN] 拟将 ${park_q:,.2f} USDC 从 CARD 存入活期 {prod['product_id']}（确认请加 --live）{RESET}")
+        return
+    if not prod.get("can_purchase") or prod.get("is_sold_out"):
+        print(f"  {RED}❌ 活期产品当前不可申购或已售罄。{RESET}")
+        return
+
+    resp = client.subscribe_simple_earn_usdc(park_q, product_id=prod["product_id"])
+    print(f"  {GREEN}✅ 已成功存入 ${park_q:,.2f} USDC 到活期 {prod['product_id']}！回执: {resp}{RESET}")
+    append_audit(run_id, mode_tag, "EARN_SUBSCRIBE", "OK", f"手动存活期 {prod['product_id']}", symbol="USDC", side="SUBSCRIBE", notional_usd=f"{park_q:.2f}")
+    send_webhook(
+        settings.webhook_url,
+        title="💰 闲置 USDC 已存入活期理财",
+        body=f"已将 `${park_q:,.2f}` USDC 从资金钱包存入 `{prod['product_id']}`\n实时综合年化（前5000U）：**{apr_pct:.2f}%**",
+        proxies=settings.proxies,
+        template="green",
+    )
+
+
 # =============================================================================
 # 六、命令行入口（配置加载纳入异常保护 + 进程互斥锁 + 默认强锁 --dry-run）
 # =============================================================================
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Binance Stocks 美股 ETF v2.2 生产级全自动执行引擎（默认安全模拟模式）"
+        description="Binance Stocks 美股 ETF v2.3 生产级全自动执行引擎（默认安全模拟模式）"
     )
-    parser.add_argument("--mode", choices=["signal", "execute"], required=True)
+    parser.add_argument("--mode", choices=["signal", "execute", "earn-sweep"], required=True)
     exec_group = parser.add_mutually_exclusive_group()
     exec_group.add_argument("--dry-run", dest="dry_run", action="store_true", default=True)
     exec_group.add_argument("--live", dest="dry_run", action="store_false")
@@ -2023,6 +2169,8 @@ def main() -> None:
         with acquire_process_lock():
             if args.mode == "signal":
                 run_signal_mode(settings=settings, force_refresh=not args.no_refresh, run_id=run_id)
+            elif args.mode == "earn-sweep":
+                run_earn_sweep_mode(settings=settings, is_live=not args.dry_run, run_id=run_id)
             else:
                 run_execute_mode(
                     settings=settings,

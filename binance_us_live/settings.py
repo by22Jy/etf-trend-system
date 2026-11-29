@@ -80,6 +80,9 @@ class RuntimeSettings:
     max_order_usd: float
     max_total_order_usd: float
     sim_init_cash_usd: float
+    auto_earn_idle_usdc: bool = True
+    earn_min_subscribe_usd: float = 10.0
+    earn_keep_cash_buffer_usd: float = 0.0
 
     @property
     def has_credentials(self) -> bool:
@@ -106,6 +109,8 @@ def load_runtime_settings() -> RuntimeSettings:
             f"不支持 BINANCE_WALLET_TYPE={wallet}：币安美股卖出回款始终结算到资金钱包(CARD)，"
             f"为保证资金闭环核算准确，自动化实盘仅允许使用 CARD（资金钱包）。"
         )
+    auto_earn_raw = os.environ.get("AUTO_EARN_IDLE_USDC", "true").strip().lower()
+    auto_earn = auto_earn_raw in {"1", "true", "yes", "on"}
     return RuntimeSettings(
         api_key=os.environ.get("BINANCE_API_KEY", "").strip(),
         api_secret=os.environ.get("BINANCE_API_SECRET", "").strip(),
@@ -116,6 +121,9 @@ def load_runtime_settings() -> RuntimeSettings:
         max_order_usd=float(os.environ.get("MAX_ORDER_USD", "1000")),
         max_total_order_usd=float(os.environ.get("MAX_TOTAL_ORDER_USD", "4000")),
         sim_init_cash_usd=float(os.environ.get("SIM_INIT_CASH_USD", "5000")),
+        auto_earn_idle_usdc=auto_earn,
+        earn_min_subscribe_usd=float(os.environ.get("EARN_MIN_SUBSCRIBE_USD", "10")),
+        earn_keep_cash_buffer_usd=float(os.environ.get("EARN_KEEP_CASH_BUFFER_USD", "0")),
     )
 
 

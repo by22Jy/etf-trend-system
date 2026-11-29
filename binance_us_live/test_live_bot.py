@@ -52,10 +52,13 @@ def _dummy_settings(**overrides) -> st.RuntimeSettings:
 
 
 class FakeBinanceClient:
-    def __init__(self, cash_usdc: str = "1500", locked_usdc: str = "0", freeze_usdc: str = "0", holdings: dict | None = None, quotes: dict | None = None):
+    def __init__(self, cash_usdc: str = "1500", locked_usdc: str = "0", freeze_usdc: str = "0", earn_usdc: str = "0", holdings: dict | None = None, quotes: dict | None = None):
         self.cash = Decimal(cash_usdc)
         self.locked = Decimal(locked_usdc)
         self.freeze = Decimal(freeze_usdc)
+        self.earn = Decimal(earn_usdc)
+        self.earn_redeems: list[dict] = []
+        self.earn_subscribes: list[dict] = []
         self.holdings: dict[str, Decimal] = {k: Decimal(str(v)) for k, v in (holdings or {}).items()}
         self.quotes = quotes or {
             "SPY": {"bidPrice": "500.00", "askPrice": "500.10"},
@@ -79,6 +82,35 @@ class FakeBinanceClient:
             "freeze": self.freeze,
             "total": self.cash + self.locked + self.freeze,
         }
+
+    def get_simple_earn_usdc_position(self):
+        return {"total_amount": self.earn, "product_id": "USDC001", "can_redeem": True}
+
+    def get_simple_earn_usdc_product(self):
+        return {
+            "product_id": "USDC001",
+            "base_apr": 0.0188,
+            "tier_apr": 0.03,
+            "total_top_apr": 0.0488,
+            "can_purchase": True,
+            "can_redeem": True,
+            "is_sold_out": False,
+            "min_purchase": Decimal("0.01"),
+        }
+
+    def redeem_simple_earn_usdc(self, amount_usd=None, product_id="USDC001", redeem_all=False):
+        amt = self.earn if redeem_all else min(self.earn, Decimal(str(amount_usd)))
+        self.earn -= amt
+        self.cash += amt
+        self.earn_redeems.append({"product_id": product_id, "amount": amt, "redeem_all": redeem_all})
+        return {"redeemId": 1, "success": True}
+
+    def subscribe_simple_earn_usdc(self, amount_usd, product_id="USDC001"):
+        amt = min(self.cash, Decimal(str(amount_usd)))
+        self.cash -= amt
+        self.earn += amt
+        self.earn_subscribes.append({"product_id": product_id, "amount": amt})
+        return {"purchaseId": 1, "success": True}
 
     def get_open_orders(self):
         return list(self.open_orders)
@@ -751,6 +783,62 @@ class TestV22ProductionHardening(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 pb.main()
             self.assertEqual(cm.exception.code, 1)
+
+    # 28. Simple Earn 自动存取闭环：全额在活期 -> 买入前精确赎回差额 -> 买完剩余闲置自动存回活期！
+    def test_28_simple_earn_auto_redeem_before_buy_and_sweep_after(self):
+        self._write_plan(intents=[{
+            "intent_key": "BUY:SCHD:NEW_ENTRY", "symbol": "SCHD", "name": "美股红利低波ETF",
+            "side": "BUY", "action_type": "NEW_ENTRY", "target_weight": 0.40,
+            "target_usd": 600.0, "ref_close": 35.61, "reason": "站上MA200+2%", "is_stop_loss": False,
+        }])
+        # 钱全部在活期里 ($1500), CARD 可用 $0 -> 应自动赎回 ~$604 到 CARD 买 SCHD (~$600)，不把活期剩余 $896 误判缺失
+        fake = FakeBinanceClient(cash_usdc="0", earn_usdc="1500")
+        mon_et = datetime(2026, 11, 30, 9, 40, tzinfo=ET_TZ)
+        with patch.object(lb, "BinanceStocksClient", return_value=fake), patch.object(lb, "datetime") as mdt:
+            mdt.now.return_value = mon_et
+            lb.run_execute_mode(_dummy_settings(auto_earn_idle_usdc=True), True, False, "rearn1")
+        self.assertEqual(len(fake.earn_redeems), 1)
+        self.assertEqual(len(fake.placed_orders), 1)
+        # 买入后 CARD 剩余很少（<$10）不会误申购；若本来 CARD 有 $1500，则剩余 ~$900 自动存入活期！
+        fake2 = FakeBinanceClient(cash_usdc="1500", earn_usdc="0")
+        self.state_path.unlink()
+        with patch.object(lb, "BinanceStocksClient", return_value=fake2), patch.object(lb, "datetime") as mdt:
+            mdt.now.return_value = mon_et
+            lb.run_execute_mode(_dummy_settings(auto_earn_idle_usdc=True), True, False, "rearn2")
+        self.assertEqual(len(fake2.earn_redeems), 0)
+        self.assertEqual(len(fake2.earn_subscribes), 1)
+        self.assertGreater(float(fake2.earn), 850.0)
+
+    # 29. AUTO_EARN_IDLE_USDC=False 时绝不自动赎回或申购活期
+    def test_29_auto_earn_disabled_never_touches_simple_earn(self):
+        self._write_plan(intents=[{
+            "intent_key": "BUY:SCHD:NEW_ENTRY", "symbol": "SCHD", "name": "美股红利低波ETF",
+            "side": "BUY", "action_type": "NEW_ENTRY", "target_weight": 0.40,
+            "target_usd": 600.0, "ref_close": 35.61, "reason": "站上MA200+2%", "is_stop_loss": False,
+        }])
+        fake = FakeBinanceClient(cash_usdc="1500", earn_usdc="0")
+        mon_et = datetime(2026, 11, 30, 9, 40, tzinfo=ET_TZ)
+        with patch.object(lb, "BinanceStocksClient", return_value=fake), patch.object(lb, "datetime") as mdt:
+            mdt.now.return_value = mon_et
+            lb.run_execute_mode(_dummy_settings(auto_earn_idle_usdc=False), True, False, "rearn_off")
+        self.assertEqual(len(fake.earn_redeems), 0)
+        self.assertEqual(len(fake.earn_subscribes), 0)
+
+    # 30. DRY-RUN 模式下绝不调用真实活期赎回/申购接口
+    def test_30_dry_run_never_calls_real_earn_apis(self):
+        self._write_plan(intents=[{
+            "intent_key": "BUY:SCHD:NEW_ENTRY", "symbol": "SCHD", "name": "美股红利低波ETF",
+            "side": "BUY", "action_type": "NEW_ENTRY", "target_weight": 0.40,
+            "target_usd": 600.0, "ref_close": 35.61, "reason": "站上MA200+2%", "is_stop_loss": False,
+        }])
+        fake = FakeBinanceClient(cash_usdc="100", earn_usdc="1400")
+        mon_et = datetime(2026, 11, 30, 9, 40, tzinfo=ET_TZ)
+        with patch.object(lb, "BinanceStocksClient", return_value=fake), patch.object(lb, "datetime") as mdt:
+            mdt.now.return_value = mon_et
+            lb.run_execute_mode(_dummy_settings(auto_earn_idle_usdc=True), False, False, "rearn_dry")
+        self.assertEqual(len(fake.earn_redeems), 0)
+        self.assertEqual(len(fake.earn_subscribes), 0)
+        self.assertEqual(len(fake.placed_orders), 0)
 
 
 if __name__ == "__main__":

@@ -103,6 +103,17 @@ def main() -> None:
         print(f"  {YELLOW}⚠️ 读取现货钱包 USDC 失败（不影响 CARD 交易）: {exc}{RESET}")
 
     try:
+        earn_pos = client.get_simple_earn_usdc_position()
+        earn_prod = client.get_simple_earn_usdc_product()
+        print(
+            f"  ✅ 活期理财 (Simple Earn {earn_prod['product_id']}) USDC: 持仓={BOLD}{earn_pos['total_amount']:.4f}{RESET} | "
+            f"实时年化={earn_prod['base_apr']*100:.2f}% + 阶梯加息 {earn_prod['tier_apr']*100:.2f}% = "
+            f"{GREEN}{earn_prod['total_top_apr']*100:.2f}%{RESET} | 可申购={earn_prod['can_purchase']}"
+        )
+    except Exception as exc:
+        print(f"  {YELLOW}⚠️ 读取活期理财 USDC 失败: {exc}{RESET}")
+
+    try:
         open_orders = client.get_open_orders()
         print(f"  ✅ 当前未成交美股挂单数: {len(open_orders)} 笔")
         detailed = client.reconstruct_equity_positions_detailed(target_symbols=list(target_tickers.keys()))

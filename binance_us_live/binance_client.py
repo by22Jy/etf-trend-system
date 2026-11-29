@@ -47,6 +47,10 @@ OFFICIAL_ENDPOINTS: Dict[str, str] = {
     "disclaimer": "/sapi/v1/equity/account/disclaimer",
     "funding_wallet": "/sapi/v1/asset/get-funding-asset",
     "spot_wallet": "/sapi/v3/asset/getUserAsset",
+    "earn_flexible_list": "/sapi/v1/simple-earn/flexible/list",
+    "earn_flexible_position": "/sapi/v1/simple-earn/flexible/position",
+    "earn_flexible_subscribe": "/sapi/v1/simple-earn/flexible/subscribe",
+    "earn_flexible_redeem": "/sapi/v1/simple-earn/flexible/redeem",
     "server_time": "/api/v3/time",
 }
 
@@ -278,6 +282,125 @@ class BinanceStocksClient:
                     locked = Decimal(str(r.get("locked", "0")))
                     break
         return {"free": free, "locked": locked, "total": free + locked}
+
+    # -------------------------------------------------------------------------
+    # 二（续）、币安活期理财（Simple Earn Flexible USDC）查询与自动存取
+    # -------------------------------------------------------------------------
+    def get_simple_earn_usdc_product(self) -> Dict[str, Any]:
+        """GET /sapi/v1/simple-earn/flexible/list?asset=USDC — 查询活期 USDC 产品与实时年化。"""
+        resp = self._request(
+            "GET",
+            OFFICIAL_ENDPOINTS["earn_flexible_list"],
+            params={"asset": "USDC", "size": 10},
+            signed=True,
+        ) or {}
+        rows = resp.get("rows") or []
+        for row in rows:
+            if str(row.get("asset", "")).upper() == "USDC":
+                base_apr = float(row.get("latestAnnualPercentageRate") or 0.0)
+                tiers = row.get("tierAnnualPercentageRate") or {}
+                top_tier_apr = max((float(v) for v in tiers.values()), default=0.0)
+                return {
+                    "product_id": str(row.get("productId") or "USDC001"),
+                    "base_apr": base_apr,
+                    "tier_apr": top_tier_apr,
+                    "total_top_apr": base_apr + top_tier_apr,
+                    "tiers": tiers,
+                    "can_purchase": bool(row.get("canPurchase", False)),
+                    "can_redeem": bool(row.get("canRedeem", False)),
+                    "is_sold_out": bool(row.get("isSoldOut", False)),
+                    "min_purchase": Decimal(str(row.get("minPurchaseAmount") or "0.01")),
+                }
+        return {
+            "product_id": "USDC001",
+            "base_apr": 0.0,
+            "tier_apr": 0.0,
+            "total_top_apr": 0.0,
+            "tiers": {},
+            "can_purchase": False,
+            "can_redeem": False,
+            "is_sold_out": True,
+            "min_purchase": Decimal("0.01"),
+        }
+
+    def get_simple_earn_usdc_position(self) -> Dict[str, Any]:
+        """GET /sapi/v1/simple-earn/flexible/position?asset=USDC — 查询当前活期理财 USDC 持仓。"""
+        resp = self._request(
+            "GET",
+            OFFICIAL_ENDPOINTS["earn_flexible_position"],
+            params={"asset": "USDC", "size": 50},
+            signed=True,
+        ) or {}
+        rows = resp.get("rows") or []
+        total_amt = Decimal("0")
+        product_id = "USDC001"
+        can_redeem = True
+        for row in rows:
+            if str(row.get("asset", "")).upper() == "USDC":
+                total_amt += Decimal(str(row.get("totalAmount") or "0"))
+                if row.get("productId"):
+                    product_id = str(row["productId"])
+                if row.get("canRedeem") is False:
+                    can_redeem = False
+        return {
+            "total_amount": total_amt,
+            "product_id": product_id,
+            "can_redeem": can_redeem,
+        }
+
+    def subscribe_simple_earn_usdc(
+        self,
+        amount_usd: Decimal,
+        product_id: str = "USDC001",
+    ) -> Dict[str, Any]:
+        """
+        POST /sapi/v1/simple-earn/flexible/subscribe
+        直接从资金钱包（sourceAccount=FUND）申购活期 USDC（0 手续费，无需划转权限）。
+        """
+        amt_q = Decimal(str(amount_usd)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        if amt_q <= 0:
+            raise ValueError(f"活期申购金额必须为正: {amount_usd}")
+        return self._request(
+            "POST",
+            OFFICIAL_ENDPOINTS["earn_flexible_subscribe"],
+            params={
+                "productId": product_id,
+                "amount": decimal_to_plain_str(amt_q),
+                "autoSubscribe": "false",
+                "sourceAccount": "FUND",
+            },
+            signed=True,
+        )
+
+    def redeem_simple_earn_usdc(
+        self,
+        amount_usd: Optional[Decimal] = None,
+        product_id: str = "USDC001",
+        redeem_all: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        POST /sapi/v1/simple-earn/flexible/redeem
+        直接秒级赎回活期 USDC 到资金钱包（destAccount=FUND），供买美股使用。
+        """
+        params: Dict[str, Any] = {
+            "productId": product_id,
+            "destAccount": "FUND",
+        }
+        if redeem_all:
+            params["redeemAll"] = "true"
+        else:
+            if amount_usd is None:
+                raise ValueError("非全额赎回时必须提供 amount_usd")
+            amt_q = Decimal(str(amount_usd)).quantize(Decimal("0.01"), rounding=ROUND_UP)
+            if amt_q <= 0:
+                raise ValueError(f"活期赎回金额必须为正: {amount_usd}")
+            params["amount"] = decimal_to_plain_str(amt_q)
+        return self._request(
+            "POST",
+            OFFICIAL_ENDPOINTS["earn_flexible_redeem"],
+            params=params,
+            signed=True,
+        )
 
     def get_open_orders(self) -> List[Dict[str, Any]]:
         data = self._request("GET", OFFICIAL_ENDPOINTS["open_orders"], signed=True)
