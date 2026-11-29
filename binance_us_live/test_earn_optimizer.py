@@ -458,6 +458,31 @@ class TestEarnOptimizerV2(unittest.TestCase):
         self.assertTrue(ok_u)
         self.assertGreater(got_u, Decimal("1895"))
 
+    # 16. 统一现货钱包 MAIN 模式：纯 SPOT 申购/赎回/备钱（零 FUND 调用）+ SAPI getUserAsset 延迟轮询自愈
+    def test_16_unified_main_spot_mode_and_sapi_delay_polling(self):
+        cfg = _cfg(wallet_type="MAIN")
+        fake = FakeEarnClient(spot={"USDC": "100"}, earn={"USDT": "600", "USDC": "400"})
+        # 模拟 SAPI getUserAsset 在换币后第一次查询仍返回旧余额，第二次才刷出新余额
+        orig_get_spot = fake.get_spot_asset_balances
+        lag_state = {"remaining_lags": 1}
+        last_snap = {"val": None}
+
+        def lagged_get_spot(assets):
+            cur = orig_get_spot(assets)
+            if "USDC" in [a.upper() for a in assets] and fake.spot_orders and lag_state["remaining_lags"] > 0:
+                lag_state["remaining_lags"] -= 1
+                return {"USDC": {"free": Decimal("100"), "locked": Decimal("0"), "total": Decimal("100")}}
+            return cur
+
+        fake.get_spot_asset_balances = lagged_get_spot
+        with patch.object(eo, "BinanceStocksClient", return_value=fake), patch.object(eo, "send_webhook") as mwh, patch.object(eo.time, "sleep"):
+            eo.run_prepare_cash_mode(cfg, is_live=True, explicit_need_usd=700.0, run_id="r16")
+        self.assertGreaterEqual(float(fake.spot["USDC"]), 695.0)
+        self.assertEqual(mwh.call_args.kwargs.get("template"), "green")
+        # 确认零 FUND 申购/赎回调用（100% 遵循币安 Simple Earn API 只接受 SPOT 的真实约束！）
+        self.assertTrue(all(dst == "SPOT" for _, _, dst in fake.redeems))
+        self.assertTrue(all(src == "SPOT" for _, _, src in fake.subscribes))
+
 
 if __name__ == "__main__":
     unittest.main()

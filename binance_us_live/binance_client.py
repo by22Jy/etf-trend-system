@@ -286,6 +286,12 @@ class BinanceStocksClient:
                     break
         return {"free": free, "locked": locked, "total": free + locked}
 
+    def get_trading_usdc_balance(self, wallet_type: str = "MAIN") -> Dict[str, Decimal]:
+        """按配置的交易钱包口径读取可用与总 USDC：MAIN=现货钱包(推荐，与活期闭环)，CARD=资金钱包。"""
+        if str(wallet_type).upper() == "MAIN":
+            return self.get_spot_usdc_balance()
+        return self.get_funding_usdc_balance()
+
     # -------------------------------------------------------------------------
     # 二（续）、币安活期理财（Simple Earn Flexible USDC）查询与自动存取
     # -------------------------------------------------------------------------
@@ -358,21 +364,12 @@ class BinanceStocksClient:
     ) -> Dict[str, Any]:
         """
         POST /sapi/v1/simple-earn/flexible/subscribe
-        直接从资金钱包（sourceAccount=FUND）申购活期 USDC（0 手续费，无需划转权限）。
+        从现货钱包（sourceAccount=SPOT，币安 Simple Earn API 唯一支持口径）申购活期 USDC（0 手续费）。
         """
-        amt_q = Decimal(str(amount_usd)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-        if amt_q <= 0:
-            raise ValueError(f"活期申购金额必须为正: {amount_usd}")
-        return self._request(
-            "POST",
-            OFFICIAL_ENDPOINTS["earn_flexible_subscribe"],
-            params={
-                "productId": product_id,
-                "amount": decimal_to_plain_str(amt_q),
-                "autoSubscribe": "false",
-                "sourceAccount": "FUND",
-            },
-            signed=True,
+        return self.subscribe_simple_earn_flexible(
+            amount=amount_usd,
+            product_id=product_id,
+            source_account="SPOT",
         )
 
     def redeem_simple_earn_usdc(
@@ -384,7 +381,7 @@ class BinanceStocksClient:
         return self.redeem_simple_earn_flexible(
             amount=amount_usd,
             product_id=product_id,
-            dest_account="FUND",
+            dest_account="SPOT",
             redeem_all=redeem_all,
         )
 
@@ -494,11 +491,11 @@ class BinanceStocksClient:
         self,
         amount: Decimal,
         product_id: str,
-        source_account: str = "FUND",
+        source_account: str = "SPOT",
     ) -> Dict[str, Any]:
-        """POST /sapi/v1/simple-earn/flexible/subscribe — 支持 sourceAccount=FUND 或 SPOT。"""
+        """POST /sapi/v1/simple-earn/flexible/subscribe — 币安实盘仅接受 sourceAccount=SPOT。"""
         src = source_account.upper()
-        if src not in {"FUND", "SPOT", "ALL"}:
+        if src not in {"SPOT", "FUND", "ALL"}:
             raise ValueError(f"非法 sourceAccount={source_account}")
         amt_q = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
         if amt_q <= 0:
@@ -519,12 +516,12 @@ class BinanceStocksClient:
         self,
         amount: Optional[Decimal],
         product_id: str,
-        dest_account: str = "FUND",
+        dest_account: str = "SPOT",
         redeem_all: bool = False,
     ) -> Dict[str, Any]:
-        """POST /sapi/v1/simple-earn/flexible/redeem — 支持 destAccount=FUND 或 SPOT。"""
+        """POST /sapi/v1/simple-earn/flexible/redeem — 币安实盘仅接受 destAccount=SPOT。"""
         dst = dest_account.upper()
-        if dst not in {"FUND", "SPOT"}:
+        if dst not in {"SPOT", "FUND"}:
             raise ValueError(f"非法 destAccount={dest_account}")
         params: Dict[str, Any] = {
             "productId": product_id,

@@ -502,9 +502,11 @@ class TestV22ProductionHardening(unittest.TestCase):
         self.assertFalse(lb.is_nyse_holiday(date(2027, 12, 31)))  # 2028-01-01 is Saturday -> NYSE open on 2027-12-31!
         self.assertTrue(lb.is_nyse_holiday(date(2023, 1, 2)))     # 2023-01-01 is Sunday -> Monday 01-02 observed!
 
-    # 15. MAIN 钱包被拒绝 & 飞书非 JSON 200 判失败
+    # 15. 非法钱包被拒绝 (MAIN/CARD 合法) & 飞书非 JSON 200 判失败
     def test_15_main_wallet_and_feishu_non_json(self):
         with patch.dict(os.environ, {"BINANCE_WALLET_TYPE": "MAIN"}):
+            self.assertEqual(st.load_runtime_settings().wallet_type, "MAIN")
+        with patch.dict(os.environ, {"BINANCE_WALLET_TYPE": "FUTURES"}):
             with self.assertRaises(ValueError):
                 st.load_runtime_settings()
         fake_resp = MagicMock(status_code=200, text="<html>err</html>")

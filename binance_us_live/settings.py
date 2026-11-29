@@ -125,13 +125,12 @@ class RuntimeSettings:
 
 
 def load_runtime_settings() -> RuntimeSettings:
-    """读取 .env 并返回强类型运行配置；强制校验资金闭环钱包必须为 CARD。"""
+    """读取 .env 并返回强类型运行配置；仅允许使用 MAIN（现货钱包，与 Simple Earn 无缝闭环，推荐）或 CARD（资金钱包）。"""
     _load_dotenv_file(ENV_FILE)
-    wallet = os.environ.get("BINANCE_WALLET_TYPE", "CARD").strip().upper()
-    if wallet != "CARD":
+    wallet = os.environ.get("BINANCE_WALLET_TYPE", "MAIN").strip().upper()
+    if wallet not in {"MAIN", "CARD"}:
         raise ValueError(
-            f"不支持 BINANCE_WALLET_TYPE={wallet}：币安美股卖出回款始终结算到资金钱包(CARD)，"
-            f"为保证资金闭环核算准确，自动化实盘仅允许使用 CARD（资金钱包）。"
+            f"不支持 BINANCE_WALLET_TYPE={wallet}：仅允许 MAIN（现货钱包，支持活期直连免划转）或 CARD（资金钱包）。"
         )
     auto_earn_raw = os.environ.get("AUTO_EARN_IDLE_USDC", "true").strip().lower()
     auto_earn = auto_earn_raw in {"1", "true", "yes", "on"}

@@ -920,6 +920,15 @@ def execute_spot_swap_route(
                 Decimal("0"),
             )
             net_from_fills = max(Decimal("0"), gross_proceeds - comm_in_next)
+            # 实盘 SAPI getUserAsset 存在约 0.5~1.5s 缓存延迟：若初次读取未见新增余额，先轮询等待入账！
+            if bal_delta <= Decimal("0") and net_from_fills > Decimal("0"):
+                post_next_bal = _wait_for_balance(
+                    lambda a=next_asset: client.get_spot_asset_balances([a])[a]["free"],
+                    pre_next_bal + net_from_fills * Decimal("0.98"),
+                    timeout_sec=8.0,
+                    poll_interval=1.0,
+                )
+                bal_delta = max(Decimal("0"), post_next_bal - pre_next_bal)
             if bal_delta > Decimal("0"):
                 net_proceeds = min(net_from_fills, bal_delta, post_next_bal)
             elif post_next_bal >= net_from_fills and net_from_fills > Decimal("0"):
@@ -1131,10 +1140,19 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
     snap = _load_live_snapshot(client, settings)
     wl = settings.earn_whitelist
 
-    # 扣除保留在 CARD 资金钱包里的现金缓冲，不让跨币搬运把 buffer 也转走！
-    reserved_card_buf = min(snap["held_fund"].get("USDC", 0.0), settings.earn_keep_cash_buffer_usd)
-    allocatable_by_asset = dict(snap["total_by_asset"])
-    allocatable_by_asset["USDC"] = max(0.0, allocatable_by_asset.get("USDC", 0.0) - reserved_card_buf)
+    is_spot_unified = (settings.wallet_type == "MAIN")
+    # 扣除保留在主交易钱包里的现金缓冲，不让跨币搬运把 buffer 也转走！
+    if is_spot_unified:
+        # 实测币安 Simple Earn API 仅接受 sourceAccount=SPOT：统一现货模式仅优化 SPOT + Earn（若 FUND 有残留则提示手动转入 SPOT）
+        reserved_buf = min(snap["held_spot"].get("USDC", 0.0), settings.earn_keep_cash_buffer_usd)
+        allocatable_by_asset = {a: snap["held_earn"][a] + snap["held_spot"][a] for a in wl}
+        fund_leftover = sum(snap["held_fund"].values())
+        if fund_leftover > 1.0:
+            print(f"  {YELLOW}ℹ️  资金钱包(FUND)另有 ${fund_leftover:,.2f} 闲置稳定币；因币安活期 API 仅支持 SPOT，建议在 App 手动转入现货账户参与自动吃息。{RESET}")
+    else:
+        reserved_buf = min(snap["held_fund"].get("USDC", 0.0), settings.earn_keep_cash_buffer_usd)
+        allocatable_by_asset = dict(snap["total_by_asset"])
+    allocatable_by_asset["USDC"] = max(0.0, allocatable_by_asset.get("USDC", 0.0) - reserved_buf)
     allocatable_total = sum(allocatable_by_asset.values())
 
     # 锁定已脱锚非 USDC 持仓并强制生成红卡告警（绝不静默丢告警！）
@@ -1170,7 +1188,7 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
     all_warnings = list(dict.fromkeys(depeg_alerts + plan_warnings))
 
     print(
-        f"总闲置: ${snap['total_idle']:,.2f} (保留CARD缓冲 ${reserved_card_buf:,.2f}, 可分配 ${allocatable_total:,.2f}) | "
+        f"总闲置: ${snap['total_idle']:,.2f} (保留{settings.wallet_type}缓冲 ${reserved_buf:,.2f}, 可分配 ${allocatable_total:,.2f}) | "
         f"白名单: {', '.join(wl)}"
     )
     _print_dashboard(snap, target_alloc, settings)
@@ -1236,7 +1254,7 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
                     )
                     need_to_spot = max(Decimal("0"), amt_d - cur_spot_avail)
 
-                if need_to_spot >= Decimal("0.01"):
+                if need_to_spot >= Decimal("0.01") and not is_spot_unified:
                     from_prod = snap["products"].get(mv.from_asset)
                     if from_prod and from_prod.get("can_purchase") and not from_prod.get("is_sold_out"):
                         fund_free = client.get_funding_asset_balances([mv.from_asset])[mv.from_asset]["free"]
@@ -1274,12 +1292,16 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
     if is_live:
         snap = _load_live_snapshot(client, settings)
     swept_any = False
+    sweep_sources = ("SPOT",) if is_spot_unified else ("FUND", "SPOT")
     for a in wl:
         prod = snap["products"].get(a)
         if not prod or (not prod.get("can_purchase")) or prod.get("is_sold_out"):
             continue
-        for src_name, avail in (("FUND", snap["held_fund"][a]), ("SPOT", snap["held_spot"][a])):
-            buf = settings.earn_keep_cash_buffer_usd if (a == "USDC" and src_name == "FUND") else 0.0
+        for src_name in sweep_sources:
+            avail = snap["held_spot"][a] if src_name == "SPOT" else snap["held_fund"][a]
+            buf = settings.earn_keep_cash_buffer_usd if (
+                a == "USDC" and ((is_spot_unified and src_name == "SPOT") or (not is_spot_unified and src_name == "FUND"))
+            ) else 0.0
             to_park = avail - buf
             if to_park < settings.earn_min_subscribe_usd:
                 continue
@@ -1412,25 +1434,28 @@ def run_prepare_cash_mode(
             print(f"  {YELLOW}⚠️ {skip_msg}{RESET}")
             return
 
-    card_free_usdc = snap["held_fund"].get("USDC", 0.0)
-    shortfall = max(0.0, need_usd - card_free_usdc)
-    print(f"  目标备钱 USDC: ${need_usd:,.2f} | 当前 CARD 可用: ${card_free_usdc:,.2f} | 缺口: ${shortfall:,.2f}")
+    is_spot_unified = (settings.wallet_type == "MAIN")
+    target_wallet_label = "SPOT(现货)" if is_spot_unified else "CARD(资金)"
+    ready_usdc = snap["held_spot"].get("USDC", 0.0) if is_spot_unified else snap["held_fund"].get("USDC", 0.0)
+    shortfall = max(0.0, need_usd - ready_usdc)
+    print(f"  目标备钱 USDC: ${need_usd:,.2f} | 当前 {target_wallet_label} 可用: ${ready_usdc:,.2f} | 缺口: ${shortfall:,.2f}")
     if shortfall < 1.0:
-        print(f"  {GREEN}✅ CARD 资金钱包 USDC 已充足，无需从活期赎回！{RESET}")
+        print(f"  {GREEN}✅ {target_wallet_label} USDC 已充足，无需从活期赎回！{RESET}")
         return
 
-    summary_lines = [f"**模式**：`{mode_tag}` ｜ **目标备钱**：`${need_usd:,.2f}` ｜ **初始缺口**：`${shortfall:,.2f}`"]
+    summary_lines = [f"**模式**：`{mode_tag}` ｜ **目标钱包**：`{target_wallet_label}` ｜ **目标备钱**：`${need_usd:,.2f}` ｜ **初始缺口**：`${shortfall:,.2f}`"]
     usdc_pid = snap["earn_pos"]["USDC"]["product_id"]
     all_depeg_alerts: List[str] = []
 
-    # Step 1: 优先自愈消耗 SPOT 中滞留的健康资金（先 SPOT USDC，再 SPOT 其他健康稳定币；取整后粉尘跳过不阻断！）
-    spot_usdc_avail = snap["held_spot"].get("USDC", 0.0)
-    if shortfall >= 1.0 and spot_usdc_avail >= 1.0:
-        move_sp_u = min(shortfall, spot_usdc_avail)
-        print(f"  -> [SPOT自愈] 发现现货滞留 ${spot_usdc_avail:,.2f} USDC，先回流 ${move_sp_u:,.2f} 到 CARD")
-        arrived = _bridge_usdc_spot_to_fund_via_earn(client, Decimal(str(move_sp_u)), usdc_pid, run_id, mode_tag, is_live)
-        shortfall = max(0.0, shortfall - float(arrived))
-        summary_lines.append(f"• 🔄 **[SPOT自愈]** `USDC` `${float(arrived):,.2f}` → `CARD`")
+    # Step 1: 优先自愈消耗 SPOT 中滞留的健康资金（取整后粉尘跳过不阻断！）
+    if not is_spot_unified:
+        spot_usdc_avail = snap["held_spot"].get("USDC", 0.0)
+        if shortfall >= 1.0 and spot_usdc_avail >= 1.0:
+            move_sp_u = min(shortfall, spot_usdc_avail)
+            print(f"  -> [SPOT自愈] 发现现货滞留 ${spot_usdc_avail:,.2f} USDC，先回流 ${move_sp_u:,.2f} 到 CARD")
+            arrived = _bridge_usdc_spot_to_fund_via_earn(client, Decimal(str(move_sp_u)), usdc_pid, run_id, mode_tag, is_live)
+            shortfall = max(0.0, shortfall - float(arrived))
+            summary_lines.append(f"• 🔄 **[SPOT自愈]** `USDC` `${float(arrived):,.2f}` → `CARD`")
 
     for a in settings.earn_whitelist:
         if a == "USDC":
@@ -1459,58 +1484,59 @@ def run_prepare_cash_mode(
             if not ok_tr:
                 print(f"  ℹ️  [SPOT自愈跳过] 滞留 {a} ${ch_d:,.2f} 取整后不可交易（{nt_reason}），跳过零碎粉尘")
                 break
-            print(f"  -> [SPOT自愈] 换回滞留 {a} ${ch_d:,.2f} -> USDC -> CARD")
+            print(f"  -> [SPOT自愈] 换回滞留 {a} ${ch_d:,.2f} -> USDC ({target_wallet_label})")
             got_u, _ = execute_spot_swap_route(client, a, "USDC", ch_d, flts, settings, run_id, mode_tag, is_live)
-            arrived = _bridge_usdc_spot_to_fund_via_earn(client, got_u, usdc_pid, run_id, mode_tag, is_live)
+            arrived = got_u if is_spot_unified else _bridge_usdc_spot_to_fund_via_earn(client, got_u, usdc_pid, run_id, mode_tag, is_live)
             shortfall = max(0.0, shortfall - float(arrived))
             rem_sp -= ch
-            summary_lines.append(f"• 🔄 **[SPOT自愈]** `{a}` `${ch_d:,.2f}` → `${float(arrived):,.2f} USDC` → `CARD`")
+            summary_lines.append(f"• 🔄 **[SPOT自愈]** `{a}` `${ch_d:,.2f}` → `${float(arrived):,.2f} USDC` → `{target_wallet_label}`")
 
-    # Step 1.5: 吸收资金钱包 (FUND) 中闲置的健康非 USDC 白名单稳定币（通过零权限 FUND -> Earn -> SPOT 桥接换回 USDC）
-    for a in settings.earn_whitelist:
-        if a == "USDC":
-            continue
-        fd_amt = snap["held_fund"].get(a, 0.0)
-        if fd_amt <= 1.0:
-            continue
-        peg = snap["pegs"].get(a)
-        if peg is None or abs(peg - 1.0) > settings.earn_max_sell_depeg_pct:
-            al = f"🛑 [防割肉保护] FUND 持有 {a} (${fd_amt:,.2f}) 汇率 {peg} 脱锚，跳过不割肉！"
-            all_depeg_alerts.append(al)
-            print(f"  {RED}{al}{RESET}")
-            continue
-        if shortfall < 5.0 or fd_amt < 5.0:
-            continue
-        prod_a = snap["products"].get(a)
-        if not prod_a or (not prod_a.get("can_purchase")) or prod_a.get("is_sold_out"):
-            print(f"  {YELLOW}⚠️ [FUND桥接跳过] {a} 当前活期不可申购，无法执行零权限 FUND→Earn→SPOT 桥接{RESET}")
-            continue
-        route_syms = {sym for sym, _ in get_swap_route(a, "USDC")}
-        flts = client.get_spot_exchange_filters(route_syms)
-        slice_cap = compute_safe_slice_cap(client, a, "USDC", flts, settings)
-        rem_fd = min(shortfall, fd_amt)
-        min_pur = float(prod_a.get("min_purchase") or 0.01)
-        while rem_fd >= max(5.0, min_pur) and shortfall >= 5.0:
-            ch = min(rem_fd, slice_cap)
-            if rem_fd > slice_cap and (rem_fd - slice_cap) < 10.0:
-                ch = math.floor(rem_fd / 2.0)
-            ch_d = Decimal(str(round(ch, 2)))
-            ok_tr, nt_reason = check_route_tradable(client, a, "USDC", ch_d, flts, settings)
-            if not ok_tr:
-                print(f"  ℹ️  [FUND桥接跳过] {a} ${ch_d:,.2f} 取整后不可交易（{nt_reason}），跳过零碎粉尘")
-                break
-            print(f"  -> [FUND桥接] {a} ${ch_d:,.2f} FUND -> {prod_a['product_id']} -> SPOT -> USDC -> CARD")
-            arr_sp = _bridge_asset_fund_to_spot_via_earn(client, a, ch_d, prod_a["product_id"], run_id, mode_tag, is_live)
-            if is_live:
-                ok_sp, nt_sp = check_route_tradable(client, a, "USDC", arr_sp, flts, settings)
-                if not ok_sp:
-                    print(f"  {YELLOW}⚠️ [FUND桥接] 到账 SPOT ${arr_sp:,.2f} {a} 不可交易（{nt_sp}），停止本币桥接{RESET}")
+    # Step 1.5: CARD 模式下吸收 FUND 闲置非 USDC（MAIN 模式下仅提示，绝不调非法 sourceAccount=FUND）
+    if not is_spot_unified:
+        for a in settings.earn_whitelist:
+            if a == "USDC":
+                continue
+            fd_amt = snap["held_fund"].get(a, 0.0)
+            if fd_amt <= 1.0:
+                continue
+            peg = snap["pegs"].get(a)
+            if peg is None or abs(peg - 1.0) > settings.earn_max_sell_depeg_pct:
+                al = f"🛑 [防割肉保护] FUND 持有 {a} (${fd_amt:,.2f}) 汇率 {peg} 脱锚，跳过不割肉！"
+                all_depeg_alerts.append(al)
+                print(f"  {RED}{al}{RESET}")
+                continue
+            if shortfall < 5.0 or fd_amt < 5.0:
+                continue
+            prod_a = snap["products"].get(a)
+            if not prod_a or (not prod_a.get("can_purchase")) or prod_a.get("is_sold_out"):
+                print(f"  {YELLOW}⚠️ [FUND桥接跳过] {a} 当前活期不可申购，无法执行零权限 FUND→Earn→SPOT 桥接{RESET}")
+                continue
+            route_syms = {sym for sym, _ in get_swap_route(a, "USDC")}
+            flts = client.get_spot_exchange_filters(route_syms)
+            slice_cap = compute_safe_slice_cap(client, a, "USDC", flts, settings)
+            rem_fd = min(shortfall, fd_amt)
+            min_pur = float(prod_a.get("min_purchase") or 0.01)
+            while rem_fd >= max(5.0, min_pur) and shortfall >= 5.0:
+                ch = min(rem_fd, slice_cap)
+                if rem_fd > slice_cap and (rem_fd - slice_cap) < 10.0:
+                    ch = math.floor(rem_fd / 2.0)
+                ch_d = Decimal(str(round(ch, 2)))
+                ok_tr, nt_reason = check_route_tradable(client, a, "USDC", ch_d, flts, settings)
+                if not ok_tr:
+                    print(f"  ℹ️  [FUND桥接跳过] {a} ${ch_d:,.2f} 取整后不可交易（{nt_reason}），跳过零碎粉尘")
                     break
-            got_u, _ = execute_spot_swap_route(client, a, "USDC", arr_sp, flts, settings, run_id, mode_tag, is_live)
-            arrived = _bridge_usdc_spot_to_fund_via_earn(client, got_u, usdc_pid, run_id, mode_tag, is_live)
-            shortfall = max(0.0, shortfall - float(arrived))
-            rem_fd -= ch
-            summary_lines.append(f"• 🌉 **[FUND桥接]** `{a}` `${ch_d:,.2f}` → `${float(arrived):,.2f} USDC` → `CARD`")
+                print(f"  -> [FUND桥接] {a} ${ch_d:,.2f} FUND -> {prod_a['product_id']} -> SPOT -> USDC -> CARD")
+                arr_sp = _bridge_asset_fund_to_spot_via_earn(client, a, ch_d, prod_a["product_id"], run_id, mode_tag, is_live)
+                if is_live:
+                    ok_sp, nt_sp = check_route_tradable(client, a, "USDC", arr_sp, flts, settings)
+                    if not ok_sp:
+                        print(f"  {YELLOW}⚠️ [FUND桥接] 到账 SPOT ${arr_sp:,.2f} {a} 不可交易（{nt_sp}），停止本币桥接{RESET}")
+                        break
+                got_u, _ = execute_spot_swap_route(client, a, "USDC", arr_sp, flts, settings, run_id, mode_tag, is_live)
+                arrived = _bridge_usdc_spot_to_fund_via_earn(client, got_u, usdc_pid, run_id, mode_tag, is_live)
+                shortfall = max(0.0, shortfall - float(arrived))
+                rem_fd -= ch
+                summary_lines.append(f"• 🌉 **[FUND桥接]** `{a}` `${ch_d:,.2f}` → `${float(arrived):,.2f} USDC` → `CARD`")
 
     # Step 2: 仍有缺口则按“尾部低息优先、脱锚绝不割肉”规划活期抽离，且赎回前先按可执行价格拆片并校验可交易性！
     if shortfall >= 1.0:
@@ -1535,20 +1561,26 @@ def run_prepare_cash_mode(
             print(f"  -> 抽离低息活期: {asset} ${drain_amt:,.2f} (尾部年化 {slice_apr*100:.2f}%)")
             if asset == "USDC":
                 amt_d = Decimal(str(drain_amt))
+                dst_acc = "SPOT" if is_spot_unified else "FUND"
                 if not is_live:
-                    print(f"    [DRY-RUN] 从 {pid} 赎回 ${drain_amt:,.2f} USDC 直达 CARD(FUND)")
+                    print(f"    [DRY-RUN] 从 {pid} 赎回 ${drain_amt:,.2f} USDC 直达 {target_wallet_label}")
                     shortfall = max(0.0, shortfall - drain_amt)
-                    summary_lines.append(f"• 🟡 **[模拟备钱]** 赎回 `${drain_amt:,.2f}` `USDC` → `CARD`")
+                    summary_lines.append(f"• 🟡 **[模拟备钱]** 赎回 `${drain_amt:,.2f}` `USDC` → `{target_wallet_label}`")
                 else:
-                    pre_f = client.get_funding_usdc_balance()["free"]
+                    fetch_usdc = (
+                        (lambda: client.get_spot_asset_balances(["USDC"])["USDC"]["free"])
+                        if is_spot_unified
+                        else (lambda: client.get_funding_usdc_balance()["free"])
+                    )
+                    pre_u = fetch_usdc()
                     earn_tot = client.get_simple_earn_usdc_position()["total_amount"]
                     redeem_all = amt_d >= earn_tot - Decimal("0.02")
-                    client.redeem_simple_earn_flexible(None if redeem_all else amt_d, product_id=pid, dest_account="FUND", redeem_all=redeem_all)
-                    post_f = _wait_for_balance(lambda: client.get_funding_usdc_balance()["free"], pre_f + amt_d * Decimal("0.98"), timeout_sec=15.0)
-                    arr = max(Decimal("0"), post_f - pre_f)
+                    client.redeem_simple_earn_flexible(None if redeem_all else amt_d, product_id=pid, dest_account=dst_acc, redeem_all=redeem_all)
+                    post_u = _wait_for_balance(fetch_usdc, pre_u + amt_d * Decimal("0.98"), timeout_sec=15.0)
+                    arr = max(Decimal("0"), post_u - pre_u)
                     shortfall = max(0.0, shortfall - float(arr))
-                    append_earn_audit(run_id, mode_tag, "PREPARE_REDEEM_USDC", "OK", f"{pid}->FUND 到账 ${arr:.2f}", from_asset="USDC", to_asset="USDC(CARD)", amount_usd=f"{arr:.2f}")
-                    summary_lines.append(f"• ✅ **[实盘备钱]** 赎回 `${float(arr):,.2f}` `USDC` → `CARD`")
+                    append_earn_audit(run_id, mode_tag, "PREPARE_REDEEM_USDC", "OK", f"{pid}->{dst_acc} 到账 ${arr:.2f}", from_asset="USDC", to_asset=f"USDC({dst_acc})", amount_usd=f"{arr:.2f}")
+                    summary_lines.append(f"• ✅ **[实盘备钱]** 赎回 `${float(arr):,.2f}` `USDC` → `{target_wallet_label}`")
             else:
                 # 赎回前先按实时价格与上限拆片，并预检每片取整后可交易性（避免粉尘尾巴被赎回滞留 SPOT！）
                 slice_cap = compute_safe_slice_cap(client, asset, "USDC", spot_filters, settings)
@@ -1565,9 +1597,10 @@ def run_prepare_cash_mode(
                     if not is_live:
                         print(f"    [DRY-RUN 拆片] 1) 从 {pid} 赎回 ${ch_d:,.2f} {asset} -> SPOT")
                         got, _ = execute_spot_swap_route(client, asset, "USDC", ch_d, spot_filters, settings, run_id, mode_tag, is_live=False)
-                        _bridge_usdc_spot_to_fund_via_earn(client, got, usdc_pid, run_id, mode_tag, is_live=False)
+                        if not is_spot_unified:
+                            _bridge_usdc_spot_to_fund_via_earn(client, got, usdc_pid, run_id, mode_tag, is_live=False)
                         shortfall = max(0.0, shortfall - float(got))
-                        summary_lines.append(f"• 🟡 **[模拟备钱]** `{asset}` `${ch_d:,.2f}` → 换 `USDC` → `CARD`")
+                        summary_lines.append(f"• 🟡 **[模拟备钱]** `{asset}` `${ch_d:,.2f}` → 换 `USDC` → `{target_wallet_label}`")
                     else:
                         pre_sp = client.get_spot_asset_balances([asset])[asset]["free"]
                         earn_now = client.get_simple_earn_positions([asset])[asset]["total_amount"]
@@ -1585,24 +1618,28 @@ def run_prepare_cash_mode(
                             print(f"    {YELLOW}⚠️ 到账 SPOT ${swap_in:,.2f} {asset} 不可交易（{nt_sp}），停止该币抽离{RESET}")
                             break
                         got_u, _ = execute_spot_swap_route(client, asset, "USDC", swap_in, spot_filters, settings, run_id, mode_tag, is_live=True)
-                        arr = _bridge_usdc_spot_to_fund_via_earn(client, got_u, usdc_pid, run_id, mode_tag, is_live=True)
+                        arr = got_u if is_spot_unified else _bridge_usdc_spot_to_fund_via_earn(client, got_u, usdc_pid, run_id, mode_tag, is_live=True)
                         shortfall = max(0.0, shortfall - float(arr))
-                        summary_lines.append(f"• ✅ **[实盘备钱]** `{asset}` `${swap_in:,.2f}` → `${float(arr):,.2f} USDC` → `CARD`")
+                        summary_lines.append(f"• ✅ **[实盘备钱]** `{asset}` `${swap_in:,.2f}` → `${float(arr):,.2f} USDC` → `{target_wallet_label}`")
                     rem_asset -= ch
 
-    # Step 3: 最终真实核验 CARD free USDC 是否达标（部分成交或整数零钱导致不足绝不发绿色成功！）
+    # Step 3: 最终真实核验主交易钱包 free USDC 是否达标（部分成交或整数零钱导致不足绝不发绿色成功！）
     if is_live:
-        final_card_free = float(client.get_funding_usdc_balance()["free"])
+        final_ready_free = float(
+            client.get_spot_asset_balances(["USDC"])["USDC"]["free"]
+            if is_spot_unified
+            else client.get_funding_usdc_balance()["free"]
+        )
     else:
-        final_card_free = max(card_free_usdc, need_usd - shortfall)
+        final_ready_free = max(ready_usdc, need_usd - shortfall)
 
-    met_target = final_card_free >= need_usd * 0.99
+    met_target = final_ready_free >= need_usd * 0.99
     if met_target:
-        status_note = f"✅ **备钱完成**：当前 CARD 可用 USDC **${final_card_free:,.2f}**（满足目标 `${need_usd:,.2f}`）"
+        status_note = f"✅ **备钱完成**：当前 {target_wallet_label} 可用 USDC **${final_ready_free:,.2f}**（满足目标 `${need_usd:,.2f}`）"
         print(f"\n  {GREEN}{status_note}{RESET}")
     else:
-        rem_gap = max(0.0, need_usd - final_card_free)
-        status_note = f"⚠️ **备钱未完全达标**：当前 CARD 可用 **${final_card_free:,.2f}**，仍缺 **${rem_gap:,.2f}**（请检查部分成交/脱锚锁定/整数零钱）"
+        rem_gap = max(0.0, need_usd - final_ready_free)
+        status_note = f"⚠️ **备钱未完全达标**：当前 {target_wallet_label} 可用 **${final_ready_free:,.2f}**，仍缺 **${rem_gap:,.2f}**（请检查部分成交/脱锚锁定/整数零钱）"
         print(f"\n  {RED}{status_note}{RESET}")
 
     summary_lines.extend(all_depeg_alerts)
