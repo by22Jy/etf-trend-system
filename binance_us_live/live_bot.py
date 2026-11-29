@@ -551,9 +551,17 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str)
         print(f"  {GREEN}✅ 本周无任何买卖操作指令。{RESET}")
         summary_lines = [f"信号日期: {plan['signal_date']}", f"总资产: ${total_equity:,.2f}", "指令: 本周无操作，保持现状。"]
     else:
-        summary_lines = [f"信号日期: {plan['signal_date']}", f"总资产: ${total_equity:,.2f}", f"拟执行指令共 {len(intents)} 笔："]
+        summary_lines = [
+            f"信号日期: {plan['signal_date']}",
+            f"总资产: ${total_equity:,.2f} (可用USDC: ${cash_usd:,.2f})",
+            f"拟执行指令共 {len(intents)} 笔：",
+        ]
         for i, it in enumerate(intents, 1):
-            line = f"  {i}. [{it['side']}] {it['symbol']} ({it['action_type']}) 约 ${it['target_usd']:,.2f} — {it['reason']}"
+            w_pct = float(it.get("target_weight", 0.0)) * 100.0
+            line = (
+                f"  {i}. [{it['side']}] {it['symbol']} ({it['action_type']}) "
+                f"目标占比 {w_pct:.1f}% (当前估值约 ${it['target_usd']:,.2f}) — {it['reason']}"
+            )
             print(line)
             summary_lines.append(line)
 
@@ -766,8 +774,11 @@ def run_execute_mode(
     sell_intents = [x for x in intents if x["side"] == "SELL"]
     buy_intents = [x for x in intents if x["side"] == "BUY"]
     audit_summary_lines: List[str] = [
-        f"模式: {mode_tag} | 周次: {week_key} | 信号日: {plan['signal_date']}"
+        f"模式: {mode_tag} | 周次: {week_key} | 信号日: {plan['signal_date']}",
+        f"账户可用 USDC ({settings.wallet_type}): ${free_usdc:,.2f}",
     ]
+    if (not is_live) and (not rth_ok):
+        audit_summary_lines.append(f"[护栏1状态] 当前非周一常规盘(RTH)，若为实盘将直接拦截")
     executed_any_live_order = False
 
     if sell_intents:
@@ -779,6 +790,7 @@ def run_execute_mode(
                 msg = f"{sym} 当前不可卖出 (tradability={(rule or {}).get('tradability')})，跳过"
                 print(f"  {RED}🛑 {msg}{RESET}")
                 append_audit(run_id, mode_tag, "ORDER_BLOCKED", "BLOCKED", msg, symbol=sym, side="SELL")
+                audit_summary_lines.append(f"[拦截] {msg}")
                 continue
 
             try:
@@ -787,6 +799,7 @@ def run_execute_mode(
                 msg = f"{sym} 获取报价失败，暂停卖出: {exc}"
                 print(f"  {RED}🛑 {msg}{RESET}")
                 append_audit(run_id, mode_tag, "QUOTE_FAILED", "BLOCKED", msg, symbol=sym, side="SELL")
+                audit_summary_lines.append(f"[报价异常] {msg}")
                 continue
 
             if spread > EXEC_SPREAD_BLOCK_PCT:
@@ -796,6 +809,7 @@ def run_execute_mode(
                     run_id, mode_tag, "GUARDRAIL_SPREAD", "BLOCKED", msg,
                     symbol=sym, side="SELL", spread_pct=f"{spread*100:.3f}%",
                 )
+                audit_summary_lines.append(f"[护栏3拦截] {msg}")
                 continue
 
             limit_px_str = format_limit_price(bid * Decimal(str(1.0 - LIMIT_SELL_SLIPPAGE)), "SELL")
@@ -816,6 +830,7 @@ def run_execute_mode(
                 msg = f"{sym} 拟卖出数量 {qty_aligned} (约 ${notional:.2f}) 低于最小金额 ${min_notional:.2f}，跳过"
                 print(f"  {YELLOW}⚠️ {msg}{RESET}")
                 append_audit(run_id, mode_tag, "ORDER_SKIPPED", "SKIPPED", msg, symbol=sym, side="SELL")
+                audit_summary_lines.append(f"[跳过] {msg}")
                 continue
 
             if notional > settings.max_order_usd:
@@ -826,6 +841,7 @@ def run_execute_mode(
                     symbol=sym, side="SELL", quantity=decimal_to_plain_str(qty_aligned),
                     limit_price=limit_px_str, notional_usd=f"{notional:.2f}",
                 )
+                audit_summary_lines.append(f"[护栏4拦截] {msg}")
                 continue
 
             qty_str = decimal_to_plain_str(qty_aligned)
@@ -895,6 +911,13 @@ def run_execute_mode(
     # -------------------------------------------------------------------------
     if buy_intents:
         print(f"\n{BOLD}【阶段二：执行买入指令（共 {len(buy_intents)} 笔，当前可用 USDC=${free_usdc:,.2f}）】{RESET}")
+        # 动态按执行时最新实时总权益重算 NEW_ENTRY 预算（兼容周末/周一早刚划入 USDC 的场景）
+        ref_pos_usd = float((plan.get("valuation_snapshot") or {}).get("positions_usd", 0.0))
+        live_est_equity = float(free_usdc) + ref_pos_usd
+        for it in buy_intents:
+            if it.get("action_type") == "NEW_ENTRY" and live_est_equity > 0 and float(it.get("target_weight") or 0) > 0:
+                it["target_usd"] = round(live_est_equity * float(it["target_weight"]), 2)
+
         spendable_usd = float(free_usdc) * (1.0 - BUY_FEE_RESERVE_RATIO)
         total_desired_buy = sum(float(it["target_usd"]) for it in buy_intents)
 
@@ -906,15 +929,16 @@ def run_execute_mode(
             )
             print(f"  {RED}🛑 [护栏4拦截] {msg}{RESET}")
             append_audit(run_id, mode_tag, "GUARDRAIL_MAX_TOTAL_USD", "BLOCKED", msg, side="BUY")
-            audit_summary_lines.append(f"[拦截] {msg}")
+            audit_summary_lines.append(f"[护栏4拦截] {msg}")
             buy_intents = []
 
         buy_scale = min(1.0, spendable_usd / total_desired_buy) if total_desired_buy > 1e-6 else 0.0
         if buy_intents and buy_scale < 0.999:
-            print(
-                f"  {YELLOW}⚠️ [护栏5资金校验] 可用已交割资金（扣 0.5% 缓冲后 ${spendable_usd:,.2f}）"
-                f"低于拟买入总额 ${total_desired_buy:,.2f}（可能因 T+1 交割在途），已自动按比例缩减至 {buy_scale*100:.1f}%，绝不透支！{RESET}"
+            msg_scale = (
+                f"可用资金(${spendable_usd:,.2f})不足拟买总额(${total_desired_buy:,.2f})，按 {buy_scale*100:.1f}% 缩减"
             )
+            print(f"  {YELLOW}⚠️ [护栏5资金校验] {msg_scale}（绝不透支）{RESET}")
+            audit_summary_lines.append(f"[护栏5提示] {msg_scale}")
 
         for it in buy_intents:
             sym = it["symbol"]
@@ -923,6 +947,7 @@ def run_execute_mode(
                 msg = f"{sym} 当前不可买入 (tradability={(rule or {}).get('tradability')})，跳过"
                 print(f"  {RED}🛑 {msg}{RESET}")
                 append_audit(run_id, mode_tag, "ORDER_BLOCKED", "BLOCKED", msg, symbol=sym, side="BUY")
+                audit_summary_lines.append(f"[拦截] {msg}")
                 continue
 
             try:
@@ -931,6 +956,7 @@ def run_execute_mode(
                 msg = f"{sym} 获取报价失败，暂停买入: {exc}"
                 print(f"  {RED}🛑 {msg}{RESET}")
                 append_audit(run_id, mode_tag, "QUOTE_FAILED", "BLOCKED", msg, symbol=sym, side="BUY")
+                audit_summary_lines.append(f"[报价异常] {msg}")
                 continue
 
             if spread > EXEC_SPREAD_BLOCK_PCT:
@@ -940,6 +966,7 @@ def run_execute_mode(
                     run_id, mode_tag, "GUARDRAIL_SPREAD", "BLOCKED", msg,
                     symbol=sym, side="BUY", spread_pct=f"{spread*100:.3f}%",
                 )
+                audit_summary_lines.append(f"[护栏3拦截] {msg}")
                 continue
 
             limit_px_str = format_limit_price(ask * Decimal(str(1.0 + LIMIT_BUY_SLIPPAGE)), "BUY")
@@ -957,7 +984,7 @@ def run_execute_mode(
                     run_id, mode_tag, "GUARDRAIL_MAX_USD", "BLOCKED", msg,
                     symbol=sym, side="BUY", limit_price=limit_px_str, notional_usd=f"{alloc_usd:.2f}",
                 )
-                audit_summary_lines.append(f"[拦截] {sym} 超单笔上限 ${settings.max_order_usd:,.0f}")
+                audit_summary_lines.append(f"[护栏4拦截] {sym} 超单笔上限 ${settings.max_order_usd:,.0f}")
                 continue
 
             # 若标的常规盘不支持碎股，强制按 1 股整数步长向下取整
@@ -971,6 +998,7 @@ def run_execute_mode(
                 msg = f"{sym} 拟买入 {qty_aligned} 股 (约 ${notional:.2f}) 低于平台最小门槛 (${min_notional:.2f})，跳过"
                 print(f"  {YELLOW}⚠️ {msg}{RESET}")
                 append_audit(run_id, mode_tag, "ORDER_SKIPPED", "SKIPPED", msg, symbol=sym, side="BUY")
+                audit_summary_lines.append(f"[跳过] {msg}")
                 continue
 
             qty_str = decimal_to_plain_str(qty_aligned)
