@@ -320,6 +320,8 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
         body="\n".join(summary_lines),
         proxies=settings.proxies,
         template="red" if all_warnings else ("green" if is_live else "blue"),
+        mentions=settings.webhook_mentions,
+        mention_level=settings.webhook_mention_level,
     )
     print("=" * 106)
 
@@ -568,5 +570,7 @@ def run_prepare_cash_mode(
         body="\n".join(summary_lines),
         proxies=settings.proxies,
         template=card_color,
+        mentions=settings.webhook_mentions,
+        mention_level=settings.webhook_mention_level,
     )
     print("=" * 106)

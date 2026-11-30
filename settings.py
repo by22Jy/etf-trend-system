@@ -92,6 +92,8 @@ class RuntimeSettings:
     max_order_usd: float
     max_total_order_usd: float
     sim_init_cash_usd: float
+    webhook_mentions: Tuple[str, ...] = ()     # 飞书/企微卡片 @ 提醒名单（支持邮箱/open_id/user_id/all，留空不 @）
+    webhook_mention_level: str = "all"         # @ 触发级别：all(全部) / important(绿橙红) / alert(仅橙红告警) / none(关闭)
     auto_earn_idle_usdc: bool = True
     earn_min_subscribe_usd: float = 10.0
     earn_keep_cash_buffer_usd: float = 0.0
@@ -148,6 +150,14 @@ def load_runtime_settings() -> RuntimeSettings:
                 k, v = pair.split(":", 1)
                 caps[k.strip().upper()] = max(0.0, min(1.0, float(v.strip())))
 
+    mentions_raw = os.environ.get("WEBHOOK_MENTIONS", "").strip()
+    webhook_mentions = tuple(dict.fromkeys(x.strip() for x in mentions_raw.split(",") if x.strip()))
+    mention_level = os.environ.get("WEBHOOK_MENTION_LEVEL", "all").strip().lower() or "all"
+    if mention_level not in {"all", "important", "alert", "none", "off"}:
+        raise ValueError(
+            f"不支持 WEBHOOK_MENTION_LEVEL={mention_level}：仅允许 all / important / alert / none。"
+        )
+
     return RuntimeSettings(
         api_key=os.environ.get("BINANCE_API_KEY", "").strip(),
         api_secret=os.environ.get("BINANCE_API_SECRET", "").strip(),
@@ -158,6 +168,8 @@ def load_runtime_settings() -> RuntimeSettings:
         max_order_usd=float(os.environ.get("MAX_ORDER_USD", "1000")),
         max_total_order_usd=float(os.environ.get("MAX_TOTAL_ORDER_USD", "4000")),
         sim_init_cash_usd=float(os.environ.get("SIM_INIT_CASH_USD", "5000")),
+        webhook_mentions=webhook_mentions,
+        webhook_mention_level=mention_level,
         auto_earn_idle_usdc=auto_earn,
         earn_min_subscribe_usd=float(os.environ.get("EARN_MIN_SUBSCRIBE_USD", "10")),
         earn_keep_cash_buffer_usd=float(os.environ.get("EARN_KEEP_CASH_BUFFER_USD", "0")),

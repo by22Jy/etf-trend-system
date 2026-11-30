@@ -145,7 +145,15 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str,
         msg = f"计划 {plan_id} 已存在执行/对账记录（{len(existing_plan_exec)} 项），拒绝覆盖执行中的 pending_plan.json！"
         print(f"{RED}🛑 {msg}{RESET}")
         audit(run_id, "signal", "SIGNAL_OVERWRITE_BLOCKED", "BLOCKED", msg)
-        context.send_webhook(settings.webhook_url, "⚠️ 拒绝覆盖执行中计划", msg, settings.proxies, template="orange")
+        context.send_webhook(
+            settings.webhook_url,
+            "⚠️ 拒绝覆盖执行中计划",
+            msg,
+            settings.proxies,
+            template="orange",
+            mentions=settings.webhook_mentions,
+            mention_level=settings.webhook_mention_level,
+        )
         return
 
     print(f"\n  账户估值来源: {data_source_note}")
@@ -416,6 +424,8 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str,
         body="\n".join(summary_lines),
         proxies=settings.proxies,
         template="blue" if signal_valid_for_live else "orange",
+        mentions=settings.webhook_mentions,
+        mention_level=settings.webhook_mention_level,
     )
     print("=" * 98)
 

@@ -102,7 +102,15 @@ def main() -> None:
         print(f"\n{RED}❌ 活期优化器异常: {exc}{RESET}")
         append_earn_audit(run_id, args.mode, "ERROR", "ERROR", str(exc))
         if settings is not None:
-            send_webhook(settings.webhook_url, "🛑 活期优化器异常告警", str(exc), settings.proxies, template="red")
+            send_webhook(
+                settings.webhook_url,
+                "🛑 活期优化器异常告警",
+                str(exc),
+                settings.proxies,
+                template="red",
+                mentions=settings.webhook_mentions,
+                mention_level=settings.webhook_mention_level,
+            )
         sys.exit(1)
 
 

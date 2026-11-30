@@ -333,7 +333,15 @@ def run_execute_mode(
             msg = "实盘模式缺少有效的 BINANCE_API_KEY / BINANCE_API_SECRET，强制中止！"
             print(f"\n{RED}🛑 {msg}{RESET}")
             audit(run_id, mode_tag, "GUARDRAIL_CREDS", "BLOCKED", msg)
-            context.send_webhook(settings.webhook_url, "🛑 美股实盘中止", msg, settings.proxies, template="red")
+            context.send_webhook(
+                settings.webhook_url,
+                "🛑 美股实盘中止",
+                msg,
+                settings.proxies,
+                template="red",
+                mentions=settings.webhook_mentions,
+                mention_level=settings.webhook_mention_level,
+            )
             return
         client = context.client_factory(settings)
         if has_any_unresolved_history:
@@ -349,7 +357,15 @@ def run_execute_mode(
             if not reconciled_ok:
                 msg = "存在无法确认终态的历史遗留订单，为防重复下单已强制中止，请人工核查币安 App！"
                 print(f"\n{RED}🛑 {msg}{RESET}")
-                context.send_webhook(settings.webhook_url, "🛑 美股实盘对账中止", "\n".join(audit_summary_lines), settings.proxies, template="red")
+                context.send_webhook(
+                    settings.webhook_url,
+                    "🛑 美股实盘对账中止",
+                    "\n".join(audit_summary_lines),
+                    settings.proxies,
+                    template="red",
+                    mentions=settings.webhook_mentions,
+                    mention_level=settings.webhook_mention_level,
+                )
                 return
 
     if is_live and week_completed:
@@ -400,7 +416,15 @@ def run_execute_mode(
     if is_live and not rth_ok:
         print(f"\n{RED}🛑 [护栏1拦截] {rth_msg}{RESET}")
         audit(run_id, mode_tag, "GUARDRAIL_RTH", "BLOCKED", rth_msg)
-        context.send_webhook(settings.webhook_url, "⚠️ 美股实盘被RTH锁拦截", rth_msg, settings.proxies, template="orange")
+        context.send_webhook(
+            settings.webhook_url,
+            "⚠️ 美股实盘被RTH锁拦截",
+            rth_msg,
+            settings.proxies,
+            template="orange",
+            mentions=settings.webhook_mentions,
+            mention_level=settings.webhook_mention_level,
+        )
         return
 
     # -------------------------------------------------------------------------
@@ -438,14 +462,30 @@ def run_execute_mode(
             msg = f"计划 {plan_id} 为降级/非周五/未定格计划（degraded={plan.get('degraded')}, skip={plan.get('skip_reason')}），严禁用于 --live 实盘！"
             print(f"\n{RED}🛑 [计划拦截] {msg}{RESET}")
             audit(run_id, mode_tag, "GUARDRAIL_INVALID_PLAN", "BLOCKED", msg)
-            context.send_webhook(settings.webhook_url, "🛑 美股实盘拒绝无效计划", msg, settings.proxies, template="red")
+            context.send_webhook(
+                settings.webhook_url,
+                "🛑 美股实盘拒绝无效计划",
+                msg,
+                settings.proxies,
+                template="red",
+                mentions=settings.webhook_mentions,
+                mention_level=settings.webhook_mention_level,
+            )
             return
 
         if is_live and plan_too_stale:
             msg = f"计划过期（信号日 {signal_date_str}，距今 {plan_age_days} 天 > 4 天），强制中止！"
             print(f"\n{RED}🛑 {msg}{RESET}")
             audit(run_id, mode_tag, "GUARDRAIL_STALE_PLAN", "BLOCKED", msg)
-            context.send_webhook(settings.webhook_url, "🛑 美股实盘拦截过期计划", msg, settings.proxies, template="red")
+            context.send_webhook(
+                settings.webhook_url,
+                "🛑 美股实盘拦截过期计划",
+                msg,
+                settings.proxies,
+                template="red",
+                mentions=settings.webhook_mentions,
+                mention_level=settings.webhook_mention_level,
+            )
             return
 
         if not base_intents and not is_first_friday:
@@ -468,7 +508,15 @@ def run_execute_mode(
             audit(run_id, mode_tag, "GUARDRAIL_OPEN_ORDERS", "BLOCKED", msg)
             audit_summary_lines.append(f"• 🛑 **[护栏2b拦截]** {msg}")
             if is_live:
-                context.send_webhook(settings.webhook_url, "🛑 美股实盘被挂单锁拦截", "\n".join(audit_summary_lines), settings.proxies, template="red")
+                context.send_webhook(
+                    settings.webhook_url,
+                    "🛑 美股实盘被挂单锁拦截",
+                    "\n".join(audit_summary_lines),
+                    settings.proxies,
+                    template="red",
+                    mentions=settings.webhook_mentions,
+                    mention_level=settings.webhook_mention_level,
+                )
                 return
 
         bal = _get_trading_usdc(client, settings)
@@ -788,7 +836,15 @@ def run_execute_mode(
                         "run_id": run_id,
                     }
                     save_state(state, context=context)
-                context.send_webhook(settings.webhook_url, "🛑 美股实盘卖出未决阻断", "\n".join(audit_summary_lines), settings.proxies, template="red")
+                context.send_webhook(
+                    settings.webhook_url,
+                    "🛑 美股实盘卖出未决阻断",
+                    "\n".join(audit_summary_lines),
+                    settings.proxies,
+                    template="red",
+                    mentions=settings.webhook_mentions,
+                    mention_level=settings.webhook_mention_level,
+                )
                 return
             if not ok:
                 all_intents_completed = False
@@ -835,7 +891,15 @@ def run_execute_mode(
                             "run_id": run_id,
                         }
                         save_state(state, context=context)
-                    context.send_webhook(settings.webhook_url, "🛑 美股实盘减仓未决阻断", "\n".join(audit_summary_lines), settings.proxies, template="red")
+                    context.send_webhook(
+                        settings.webhook_url,
+                        "🛑 美股实盘减仓未决阻断",
+                        "\n".join(audit_summary_lines),
+                        settings.proxies,
+                        template="red",
+                        mentions=settings.webhook_mentions,
+                        mention_level=settings.webhook_mention_level,
+                    )
                     return
                 if not ok:
                     all_intents_completed = False
@@ -1195,6 +1259,8 @@ def run_execute_mode(
         title=f"{'🚀 美股ETF v2.3 实盘执行报告' if is_live else '🛡️ 美股ETF v2.3 模拟演练报告'} ({week_key})",
         body="\n".join(audit_summary_lines),
         proxies=settings.proxies,
+        mentions=settings.webhook_mentions,
+        mention_level=settings.webhook_mention_level,
     )
     print(f"\n  📝 审计日志已追加 -> {context.audit_log_file}")
     if settings.webhook_url:
@@ -1243,4 +1309,6 @@ def run_earn_sweep_mode(settings: RuntimeSettings, is_live: bool, run_id: str, *
         body=f"已将 `${park_q:,.2f}` USDC 从资金钱包存入 `{prod['product_id']}`\n实时综合年化（前5000U）：**{apr_pct:.2f}%**",
         proxies=settings.proxies,
         template="green",
+        mentions=settings.webhook_mentions,
+        mention_level=settings.webhook_mention_level,
     )

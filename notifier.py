@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 import requests
 
 MAX_BODY_CHARS = 8000  # 防止极端长异常文本超出飞书/企微单条消息体上限被拒
@@ -31,6 +31,46 @@ def _pick_card_template(title: str, body: str) -> str:
     return "blue"
 
 
+def _should_mention(color: str, mention_level: str) -> bool:
+    lvl = (mention_level or "all").strip().lower()
+    if lvl in {"none", "off", "false", "0"}:
+        return False
+    if lvl == "alert":
+        return color in {"red", "orange"}
+    if lvl == "important":
+        return color in {"green", "orange", "red"}
+    return True
+
+
+def format_feishu_mentions(mentions: Optional[Sequence[str]]) -> str:
+    """将配置的提醒名单格式化为飞书 lark_md `<at ...></at>` 标签（支持 email / open_id / user_id / all）。"""
+    if not mentions:
+        return ""
+    tags = []
+    seen = set()
+    for raw in mentions:
+        item = str(raw or "").strip()
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        low = item.lower()
+        if low.startswith("email:"):
+            val = item.split(":", 1)[1].strip()
+            if val:
+                tags.append(f"<at email={val}></at>")
+        elif low.startswith("id:"):
+            val = item.split(":", 1)[1].strip()
+            if val:
+                tags.append(f"<at id={val}></at>")
+        elif low == "all":
+            tags.append("<at id=all></at>")
+        elif "@" in item:
+            tags.append(f"<at email={item}></at>")
+        else:
+            tags.append(f"<at id={item}></at>")
+    return " ".join(tags)
+
+
 def send_webhook(
     webhook_url: str,
     title: str,
@@ -38,10 +78,12 @@ def send_webhook(
     proxies: Optional[Dict[str, str]] = None,
     timeout: int = 10,
     template: Optional[str] = None,
+    mentions: Optional[Sequence[str]] = None,
+    mention_level: str = "all",
 ) -> bool:
     """
     发送结构化执行报告或风控告警。
-    - 飞书：发送彩色顶栏 + Markdown + 原生分割线的交互卡片（超长自动安全截断）；
+    - 飞书：发送彩色顶栏 + Markdown + 原生分割线的交互卡片（支持按配置 @ 提醒，超长自动安全截断）；
     - 企业微信 / Telegram：发送清晰纯文本；
     - 严格校验返回 JSON 业务状态码；已知 JSON 渠道若返回非 JSON 判定为失败。
     """
@@ -54,9 +96,10 @@ def send_webhook(
         is_feishu = _is_feishu_webhook(webhook_url)
         is_wecom = "qyapi.weixin.qq.com" in webhook_url.lower()
         is_tg = "api.telegram.org" in webhook_url.lower()
+        color = template or _pick_card_template(title, safe_body)
+        do_mention = bool(mentions) and _should_mention(color, mention_level)
 
         if is_feishu:
-            color = template or _pick_card_template(title, safe_body)
             elements = []
             sections = safe_body.split("\n---\n")
             for idx, sec in enumerate(sections):
@@ -70,6 +113,17 @@ def send_webhook(
                     )
                 if idx < len(sections) - 1:
                     elements.append({"tag": "hr"})
+            if do_mention:
+                mention_md = format_feishu_mentions(mentions)
+                if mention_md:
+                    if elements:
+                        elements.append({"tag": "hr"})
+                    elements.append(
+                        {
+                            "tag": "div",
+                            "text": {"tag": "lark_md", "content": f"🔔 提醒：{mention_md}"},
+                        }
+                    )
             payload = {
                 "msg_type": "interactive",
                 "card": {
@@ -82,7 +136,16 @@ def send_webhook(
                 },
             }
         elif is_wecom:
-            payload = {"msgtype": "text", "text": {"content": f"【{title}】\n{safe_body}"}}
+            text_obj: Dict[str, object] = {"content": f"【{title}】\n{safe_body}"}
+            if do_mention:
+                mentioned_list = [
+                    "@all" if str(x).strip().lower() == "all" else str(x).strip()
+                    for x in (mentions or ())
+                    if str(x).strip()
+                ]
+                if mentioned_list:
+                    text_obj["mentioned_list"] = mentioned_list
+            payload = {"msgtype": "text", "text": text_obj}
         elif is_tg:
             payload = {"text": f"【{title}】\n{safe_body}"}
         else:

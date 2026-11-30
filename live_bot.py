@@ -118,13 +118,29 @@ def main() -> None:
         print(f"\n{RED}❌ 币安/持仓安全异常: {exc}{RESET}")
         append_audit(run_id, args.mode, "BINANCE_OR_HOLDINGS_ERROR", "ERROR", str(exc))
         if settings is not None:
-            send_webhook(settings.webhook_url, "🛑 美股ETF脚本安全告警", str(exc), settings.proxies, template="red")
+            send_webhook(
+                settings.webhook_url,
+                "🛑 美股ETF脚本安全告警",
+                str(exc),
+                settings.proxies,
+                template="red",
+                mentions=settings.webhook_mentions,
+                mention_level=settings.webhook_mention_level,
+            )
         sys.exit(1)
     except Exception as exc:
         print(f"\n{RED}❌ 运行异常: {exc}{RESET}")
         append_audit(run_id, args.mode, "UNHANDLED_ERROR", "ERROR", str(exc))
         if settings is not None:
-            send_webhook(settings.webhook_url, "🛑 美股ETF脚本异常告警", str(exc), settings.proxies, template="red")
+            send_webhook(
+                settings.webhook_url,
+                "🛑 美股ETF脚本异常告警",
+                str(exc),
+                settings.proxies,
+                template="red",
+                mentions=settings.webhook_mentions,
+                mention_level=settings.webhook_mention_level,
+            )
         sys.exit(1)
 
 
