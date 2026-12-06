@@ -1,28 +1,29 @@
-# Crypto 4H Satellite Production Bot — Interface Contract (`SPEC.md`)
+# Crypto 4H Satellite v2.0 — Strategy and Interface Contract
 
-Target directory: `/Users/bytedance/.t3/scratch/2026-12-06-https-www-douyin-com-user-9aff179e/crypto-4h-satellite`
+Run from `~/crypto-4h-satellite` or `~/etf-trend-system/crypto-4h-satellite` on the server. The strategy trades four Binance spot pairs (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`), long only and without leverage.
 
-## 1. Frozen Strategy Rules (Verified in Satellite Arena 2022–2026)
-- Universe: `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT` (Binance Spot, **pure long, strictly 1x no leverage**).
-- Bar timeframe: **4H closed UTC candles only** (`close_time < now_ms`, NEVER use the currently forming bar).
-- Indicators (computed strictly on closed bars `0..T`):
-  - `ma120 = close.rolling(120).mean()`
-  - `hh42 = high.shift(1).rolling(42).max()`
-  - `ll21 = low.shift(1).rolling(21).min()`
-  - `atr20 = Wilder ATR(20)` seeded with 20-bar SMA of True Range, then `ewm(alpha=1/20, adjust=False).mean()`.
-- Exit (evaluated before entries):
-  - Hold symbol `s`: update `peak_close = max(peak_close, close[T])`.
-  - Exit if `close[T] < ll21[T]` (`DONCHIAN_21_LOW`) OR `close[T] < peak_close - 3.5 * atr20[T]` (`ATR_TRAILING_STOP`).
-- Entry:
-  - Flat symbol `s`: enter if `close[T] > hh42[T]` AND `close[T] > ma120[T]`.
-  - Target weight per symbol: `25%` of total satellite equity (`USDT free + Simple Earn USDT if any + 4-coin spot market value`), reserving `0.5%` cash buffer for fees/slippage.
-  - Scale proportionally if simultaneous entries exceed available USDT cash.
-- One-Way Profit Skim (High-Water-Mark Ratchet, **never lowers HWM on losses**):
-  - Initial `hwm_usd` initialized from `SKIM_INITIAL_HWM_USD` (default `400.0`) or first observed equity if unset.
-  - When `total_equity >= hwm_usd * (1 + SKIM_TRIGGER_PCT)` (default `+30%`):
-    - Recommend skimming `(total_equity - hwm_usd) * SKIM_FRACTION` (default `50%`) back to master US ETF account via manual transfer in Binance UI (API has NO transfer permission!).
-    - Send highlighted Feishu interactive card with exact recommended USDT amount and CLI command `live_bot.py --mode ack-skim --amount <USD>`.
-    - Only when user runs `--mode ack-skim --amount <USD>` does `hwm_usd` reset to `max(current_equity_after_transfer, initial_floor)` and log to `logs/skim_audit.csv`.
+## 1. Frozen Strategy Rules — Route 1
+
+Use only closed UTC 4H candles (`close_time < now_ms`). Fetch up to 800 candles per symbol and require at least 245 closed candles. Runtime indicators use the Python standard library; the pandas expressions below define the reference calculation.
+
+| Indicator | Formula |
+| --- | --- |
+| MA60 / MA120 / MA240 | `close.rolling(n).mean()` for 10 / 20 / 40 days |
+| BTC 40-day gate | `BTC.close > BTC.ma240` (strict) |
+| Three-speed trend | Count how many MAs are strictly below the close, then divide by 3 |
+| `vol20d` | `close.pct_change().rolling(120).std(ddof=1) * sqrt(6 * 365.25)` |
+| HH42 / LL21 | `high.shift(1).rolling(42).max()` / `low.shift(1).rolling(21).min()`; neither uses the current candle's high or low |
+| ATR20 | Wilder RMA of true range, seeded with a 20-bar SMA, then `ewm(alpha=1/20, adjust=False).mean()` |
+
+**Position sizing.** Total equity is spot USDT total (free and locked), Simple Earn USDT when available, and the four spot holdings marked at close. A symbol's target weight is `min(25%, 15% / max(vol20d, 1e-12)) × trend_speed`. At zero volatility the base weight is 25%.
+
+- **Open:** A symbol is flat if its total position value is below `min_notional`. Open if the close is above both MA120 and HH42 and trend speed is positive (`DONCHIAN_42_HIGH_MA120`). Altcoins also require the BTC gate to be open; BTC itself does not. Desired buy = target weight × equity.
+- **Exit:** Update the held position's peak close first. Sell all tradable free quantity on the first match: close below LL21 (`DONCHIAN_21_LOW`), close below peak − `3.5 × ATR20` (`ATR_TRAILING_STOP`), or trend speed zero (`TREND_SPEED_ZERO`). A closed BTC gate alone neither exits nor blocks rebalancing an existing altcoin position.
+- **Rebalance:** For a held position without an exit signal, compare its total position value divided by equity to the target weight. Hold if the absolute difference is under **5 percentage points**. Otherwise buy the target shortfall in USDT (`REBALANCE_ADD`) or sell the excess (`REBALANCE_TRIM`). Round trims down to the quantity step and cap at free quantity. The trim and any remaining position must each meet `min_notional`; if the target value itself is below `min_notional`, attempt to sell all tradable free quantity instead.
+
+**Execution order.** Sell exits and trims, refresh balances, redeem Simple Earn if enabled and needed, buy entries and adds, refresh balances, then evaluate the profit skim and optionally subscribe idle USDT. Cap each buy's desired amount first. If total demand exceeds `min(available USDT × (1 − CASH_RESERVE_PCT), MAX_TOTAL_ORDER_USD)`, scale eligible buys in proportion to capped demand. The default cash buffer is 0.5%. Wide-spread buy candidates are logged as `BLOCKED` and do not consume budget. If Earn redemption is not credited in full, recalculate budgets using actual spot free USDT. Pending buy budgets retain their reason; before processing a later candle, confirm any previously attempted orders have reached a terminal state.
+
+**One-way profit skim.** Start from `SKIM_INITIAL_HWM_USD` (default 400 USDT; use first observed equity if the configured value is nonpositive). When equity reaches at least 130% of the high-water mark by default and exceeds the mark, the Feishu card recommends transferring 50% of the excess to the US ETF master account. The bot never transfers funds or replenishes the satellite from the master account. After the manual Binance transfer, run `live_bot.py --mode ack-skim --amount <USD>` with the actual amount. This resets the mark to the larger of post-transfer equity and the initial floor and writes `logs/skim_audit.csv`. Drawdowns alone do not reset the mark.
 
 ## 2. Production Safety Guardrails
 1. **Default `--dry-run`**: live orders ONLY sent when `--live` is explicitly passed.
@@ -30,8 +31,8 @@ Target directory: `/Users/bytedance/.t3/scratch/2026-12-06-https-www-douyin-com-
 3. **Deterministic `clientOrderId`**: `c4h_<bar_open_ms>_<SYM>_<B|S>` (<= 36 chars, alphanumeric + underscore) so retries never double-buy/double-sell; query existing order by `origClientOrderId` before submitting.
 4. **Spread circuit breaker**: skip order & alert if `(ask - bid) / mid > MAX_SPREAD_PCT` (default `0.003` = 0.3%).
 5. **IOC Limit execution**: Buy at `ask * (1 + LIMIT_SLIPPAGE_PCT)` (`0.002`), Sell at `bid * (1 - LIMIT_SLIPPAGE_PCT)` (`0.002`), rounded strictly to exchange `tickSize` and `stepSize`, respecting `MIN_NOTIONAL` / `NOTIONAL` filter.
-6. **Hard USD caps**: single buy `<= MAX_ORDER_USD` (default `150.0` for 400U account), total buys per cycle `<= MAX_TOTAL_ORDER_USD` (default `500.0`). Sells (exits/stop-loss) are NEVER blocked by buy caps!
-7. **Simple Earn optionality**: Binance virtual sub-accounts may not have Simple Earn API enabled. `probe_simple_earn()` must catch permission/unsupported errors gracefully and return `{"supported": False, "reason": ...}` without crashing trading!
+6. **Buy caps**: single buy `<= MAX_ORDER_USD` (default 150 USDT); total buys per cycle `<= MAX_TOTAL_ORDER_USD` (default 500 USDT). Neither cap applies to exits or trims.
+7. **Simple Earn**: If the sub-account lacks access, `probe_simple_earn_usdt()` returns `{"supported": False, "reason": ...}` and trades continue using spot USDT only.
 
 ## 3. Exact `BinanceSpotClient` Interface (`exchange/binance_spot.py`)
 ```python

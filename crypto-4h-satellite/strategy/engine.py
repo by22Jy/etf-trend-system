@@ -4,10 +4,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from exchange.binance_spot import floor_to_step
-from settings import ASSET_BY_SYMBOL, ATR_STOP_MULT, Settings
+from settings import ASSET_BY_SYMBOL, ATR_STOP_MULT, MAX_SYMBOL_WEIGHT, REBALANCE_DEADBAND, VOL_TARGET_ANNUAL, Settings
 from strategy.indicators import BarSnapshot
 
 ZERO = Decimal(0)
+ENTRY_REASON = "DONCHIAN_42_HIGH_MA120"
 SKIM_STATE_FIELDS = ("skim_hwm_usd", "skim_total_usd", "skim_count")
 
 
@@ -15,6 +16,13 @@ SKIM_STATE_FIELDS = ("skim_hwm_usd", "skim_total_usd", "skim_count")
 class Sell:
     symbol: str
     quantity: Decimal
+    reason: str
+
+
+@dataclass(frozen=True)
+class Buy:
+    symbol: str
+    desired_usd: Decimal
     reason: str
 
 
@@ -38,34 +46,71 @@ def account_equity(balances: dict, prices: dict, quote_asset: str, earn_usdt=0) 
     )
 
 
-def evaluate_signals(bars: dict[str, BarSnapshot], balances: dict, filters: dict, peak_close: dict):
+def raw_target_weight(bar: BarSnapshot) -> float:
+    return min(MAX_SYMBOL_WEIGHT, VOL_TARGET_ANNUAL / max(bar.vol20d, 1e-12)) * bar.trend_speed
+
+
+def btc_regime_open(bars: dict[str, BarSnapshot]) -> bool:
+    btc = bars["BTCUSDT"]
+    return btc.close > btc.ma240
+
+
+def evaluate_signals(bars: dict[str, BarSnapshot], balances: dict, filters: dict, peak_close: dict,
+                     total_equity: Decimal):
+    btc_bull = btc_regime_open(bars)
+    deadband = decimal(REBALANCE_DEADBAND)
     sells, candidates, peaks = [], [], {}
     for symbol, bar in bars.items():
+        target_w = decimal(raw_target_weight(bar))
         if not held(bar, balances, filters):
-            if bar.close > bar.hh42 and bar.close > bar.ma120:
-                candidates.append(symbol)
+            if (bar.close > bar.hh42 and bar.close > bar.ma120 and bar.trend_speed > 0
+                    and (symbol == "BTCUSDT" or btc_bull)):
+                candidates.append(Buy(symbol, total_equity * target_w, ENTRY_REASON))
             continue
 
         peak = peaks[symbol] = max(peak_close.get(symbol) or bar.close, bar.close)
+        asset = ASSET_BY_SYMBOL[symbol]
+        free = balance(balances, asset)
+        step = filters[symbol]["step_size"]
         if bar.close < bar.ll21:
             reason = "DONCHIAN_21_LOW"
         elif bar.close < peak - ATR_STOP_MULT * bar.atr20:
             reason = "ATR_TRAILING_STOP"
+        elif bar.trend_speed == 0:
+            reason = "TREND_SPEED_ZERO"
         else:
-            continue
-        quantity = floor_to_step(balance(balances, ASSET_BY_SYMBOL[symbol]), filters[symbol]["step_size"])
-        sells.append(Sell(symbol, quantity, reason))
+            if total_equity <= ZERO:
+                continue
+            close = decimal(bar.close)
+            total_qty = balance(balances, asset, "total")
+            delta = target_w - total_qty * close / total_equity
+            if abs(delta) < deadband:
+                continue
+            if delta > ZERO:
+                candidates.append(Buy(symbol, delta * total_equity, "REBALANCE_ADD"))
+                continue
+            reason = "REBALANCE_TRIM"
+            minimum = filters[symbol]["min_notional"]
+            if target_w * total_equity >= minimum:
+                trim = floor_to_step(min(free, -delta * total_equity / close), step)
+                remainder = (total_qty - trim) * close
+                if trim * close >= minimum and (remainder >= minimum or remainder == ZERO):
+                    sells.append(Sell(symbol, trim, reason))
+                continue
+        sells.append(Sell(symbol, floor_to_step(free, step), reason))
     return sells, candidates, peaks
 
 
-def buy_budgets(candidates: list[str], total_equity: Decimal, available_usdt: Decimal, settings: Settings):
-    if not candidates:
-        return {}
-    per_symbol = min(total_equity / 4, decimal(settings.max_order_usd))
-    available = min(available_usdt * (1 - decimal(settings.cash_reserve_pct)),
-                    decimal(settings.max_total_order_usd))
-    budget = max(ZERO, min(per_symbol, available / len(candidates)))
-    return dict.fromkeys(candidates, budget)
+def buy_budgets(candidates: list[Buy], available_usdt: Decimal, settings: Settings) -> dict[str, Decimal]:
+    cap = decimal(settings.max_order_usd)
+    desired = {buy.symbol: min(buy.desired_usd, cap) for buy in candidates}
+    total = sum(desired.values())
+    usable = max(ZERO, min(available_usdt * (1 - decimal(settings.cash_reserve_pct)),
+                           decimal(settings.max_total_order_usd)))
+    if total <= usable:
+        return desired
+    scale = usable / total
+    return {symbol: amount * scale for symbol, amount in desired.items()}
 
 
 def evaluate_profit_skim(total_equity, state: dict, settings: Settings) -> dict:

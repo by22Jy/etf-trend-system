@@ -1,19 +1,23 @@
-import importlib.util
-import sys
+import os
 import unittest
+from collections import Counter
 from dataclasses import replace
 from decimal import Decimal as D
-from math import fsum
+from math import fsum, sqrt
 from pathlib import Path
-from unittest.mock import patch
+from statistics import stdev
 
-from settings import ASSET_BY_SYMBOL, BAR_MS, KLINE_FETCH_LIMIT, SYMBOLS, Settings
-from strategy.engine import account_equity, apply_ack_skim, buy_budgets, evaluate_profit_skim, evaluate_signals
+from settings import BAR_MS, KLINE_FETCH_LIMIT, SYMBOLS, Settings
+from strategy.engine import (
+    Buy, Sell, account_equity, apply_ack_skim, btc_regime_open, buy_budgets, evaluate_profit_skim,
+    evaluate_signals, raw_target_weight,
+)
 from strategy.indicators import BarSnapshot, compute_snapshot
 
-ARENA = Path(__file__).resolve().parents[2] / "satellite_arena"
-FIELDS = {"ma120": "ma", "hh42": "hh", "ll21": "ll", "atr20": "atr"}
+BTC, ETH, SOL, BNB = SYMBOLS
+DATA_DIR = Path(os.environ.get("CRYPTO_4H_PARQUET_DIR", Path(__file__).resolve().parents[2] / "satellite_arena/data/crypto_4h"))
 MARKET = {"step_size": D("0.05"), "min_notional": D("5")}
+ENTRY = "DONCHIAN_42_HIGH_MA120"
 
 
 def kline(i, close, high=None, low=None):
@@ -24,116 +28,189 @@ def kline(i, close, high=None, low=None):
 
 class IndicatorTests(unittest.TestCase):
     def test_synthetic_indicators_without_pandas(self):
-        bars = [kline(i, 100 + 2 * (i % 13), 127 + i % 7, 98 - i % 5) for i in range(180)]
+        bars = [kline(i, 100 + 2 * (i % 13), 127 + i % 7, 98 - i % 5) for i in range(300)]
         bars[8] = kline(8, 150, 151, 149)  # gap: TR is not just high - low
         tr = [bars[0]["high"] - bars[0]["low"]]
         for previous, current in zip(bars, bars[1:]):
             tr.append(max(current["high"], previous["close"]) - min(current["low"], previous["close"]))
-        for i in (124, 149, 179):
+        with self.assertRaisesRegex(ValueError, "不足 245 根"):
+            compute_snapshot(BTC, bars[:244])
+        for i in (244, 249, 299):
             with self.subTest(i=i):
                 # Closed-form weighted seed and subsequent true ranges, independent of the recurrence.
                 atr = fsum(tr[:20]) / 20 * 0.95 ** (i - 19) + fsum(tr[j] * 0.95 ** (i - j) / 20 for j in range(20, i + 1))
-                expected = {"ma120": fsum(row["close"] for row in bars[i-119:i+1]) / 120,
-                            "hh42": max(row["high"] for row in bars[i-42:i]),
-                            "ll21": min(row["low"] for row in bars[i-21:i]), "atr20": atr}
-                snapshot = compute_snapshot("BTCUSDT", list(reversed(bars[:i+1])))
+                close = [row["close"] for row in bars[:i+1]]
+                averages = {f"ma{w}": sum(close[-w:]) / w for w in (60, 120, 240)}
+                expected = averages | {"hh42": max(row["high"] for row in bars[i-42:i]),
+                                       "ll21": min(row["low"] for row in bars[i-21:i]), "atr20": atr,
+                                       "vol20d": stdev(close[j] / close[j-1] - 1 for j in range(i-119, i+1)) * sqrt(2191.5),
+                                       "trend_speed": sum(close[-1] > ma for ma in averages.values()) / 3}
+                snapshot = compute_snapshot(BTC, list(reversed(bars[:i+1])))
                 self.assertEqual(snapshot.close_time, bars[i]["close_time"])
                 for field, value in expected.items():
                     self.assertLess(abs(getattr(snapshot, field) - value), 1e-9, field)
 
     def test_channels_exclude_current_bars_high_and_low(self):
-        bars = [kline(i, 100) for i in range(125)]
-        before = compute_snapshot("BTCUSDT", bars)
-        bars[-1] = kline(124, 100, 10_000, 1)
-        after = compute_snapshot("BTCUSDT", bars)
+        bars = [kline(i, 100) for i in range(245)]
+        before = compute_snapshot(BTC, bars)
+        bars[-1] = kline(244, 100, 10_000, 1)
+        after = compute_snapshot(BTC, bars)
         self.assertEqual((after.hh42, after.ll21), (before.hh42, before.ll21))
-        self.assertEqual((after.hh42, after.ll21), (102, 98))
+        self.assertEqual((after.hh42, after.ll21, after.vol20d, after.trend_speed), (102, 98, 0, 0))
         self.assertGreater(after.atr20, before.atr20)
 
-    def test_real_parquet_matches_arena_per_bar(self):
-        paths = [ARENA / "data/crypto_4h" / f"{symbol}.parquet" for symbol in ("BTCUSDT", "SOLUSDT")]
+    def test_real_parquet_matches_pandas_per_bar(self):
+        paths = [DATA_DIR / f"{symbol}.parquet" for symbol in (BTC, SOL)]
         if not all(path.exists() for path in paths):
-            self.skipTest("Satellite Arena BTCUSDT/SOLUSDT 4H parquet 不在本机")
+            self.skipTest("设置 CRYPTO_4H_PARQUET_DIR 指向 BTCUSDT/SOLUSDT 4H parquet 所在目录")
         try:
             import pandas as pd
             import pyarrow  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"parquet 对照依赖缺失：{exc}")
 
-        # Load the reference in place without writing bytecode or retaining its import-path changes.
-        spec = importlib.util.spec_from_file_location("experiment_tf_and_skim", ARENA / "experiment_tf_and_skim.py")
-        reference = importlib.util.module_from_spec(spec)
-        with (patch.object(sys, "path", sys.path.copy()), patch.object(sys, "dont_write_bytecode", True),
-              patch.dict(sys.modules, {spec.name: reference})):
-            spec.loader.exec_module(reference)
-        tf = next(spec for spec in reference.SPECS if spec.key == "tf_4h_base")
+        snapshots, expected = {}, {}
         for path in paths:
-            with self.subTest(symbol=path.stem):
-                frame = pd.read_parquet(path).sort_index()
-                expected = reference.compute_tf_indicators(frame, tf)
-                bars = [kline(ts.value // (BAR_MS * 10**6), close, high, low) | {"open": open_}
-                        for ts, open_, high, low, close in frame[["open", "high", "low", "close"]].itertuples()]
-                symbol = path.stem
-                filters = {symbol: MARKET}
-                holdings = {ASSET_BY_SYMBOL[symbol]: {"free": 100, "total": 100}}
-                peak = None
-                entry_count = exit_count = 0
-                for i, row in enumerate(expected.itertuples(index=False)):
-                    if i < 124:
-                        continue
-                    bar = compute_snapshot(symbol, bars[max(0, i + 1 - KLINE_FETCH_LIMIT):i + 1])
-                    for field, ref_field in FIELDS.items():
-                        self.assertLess(abs(getattr(bar, field) - getattr(row, ref_field)), 1e-9, (symbol, i, field))
-                    _, candidates, _ = evaluate_signals({symbol: bar}, {}, filters, {})
-                    entry = row.close > row.hh and row.close > row.ma
-                    self.assertEqual(candidates, [symbol] if entry else [], (symbol, i, "entry"))
-                    prior = peak or row.close
-                    peak = max(prior, row.close)
-                    sells, _, peaks = evaluate_signals({symbol: bar}, holdings, filters, {symbol: prior})
-                    self.assertEqual(peaks, {symbol: peak})
-                    exit_reason = ("DONCHIAN_21_LOW" if row.close < row.ll else
-                                   "ATR_TRAILING_STOP" if row.close < peak - tf.atr_mult * row.atr else None)
-                    self.assertEqual([sell.reason for sell in sells], [exit_reason] if exit_reason else [],
-                                     (symbol, i, "exit"))
-                    entry_count += entry
-                    exit_count += bool(exit_reason)
-                    if exit_reason:
-                        peak = None
-                self.assertGreater(entry_count, 0)
-                self.assertGreater(exit_count, 0)
-                full = compute_snapshot(symbol, pd.DataFrame(bars))
-                for field, ref_field in FIELDS.items():
-                    self.assertLess(abs(getattr(full, field) - expected[ref_field].iat[-1]), 1e-9, field)
+            frame = pd.read_parquet(path).sort_index()
+            c, h, l = frame["close"], frame["high"], frame["low"]
+            tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+            atr_seed = tr.iloc[19:].copy()
+            atr_seed.iloc[0] = tr.iloc[:20].mean()
+            ma = {f"ma{w}": c.rolling(w).mean() for w in (60, 120, 240)}
+            ref = pd.DataFrame(ma | {"close": c, "hh42": h.shift().rolling(42).max(),
+                                    "ll21": l.shift().rolling(21).min(),
+                                    "atr20": atr_seed.ewm(alpha=1/20, adjust=False).mean(),
+                                    "vol20d": c.pct_change().rolling(120).std(ddof=1) * sqrt(6 * 365.25),
+                                    "trend_speed": sum((c > avg).astype(int) for avg in ma.values()) / 3})
+            ref["target"] = (0.15 / ref["vol20d"].clip(lower=1e-12)).clip(upper=0.25) * ref["trend_speed"]
+            bars = [kline(ts.value // (BAR_MS * 10**6), close, high, low) | {"open": open_}
+                    for ts, open_, high, low, close in frame[["open", "high", "low", "close"]].itertuples()]
+            symbol = path.stem
+            snapshots[symbol] = {}
+            expected[symbol] = ref = ref.iloc[244:]
+            for i, row in enumerate(ref.itertuples(), start=244):
+                bar = compute_snapshot(symbol, bars[max(0, i + 1 - KLINE_FETCH_LIMIT):i + 1])
+                snapshots[symbol][row.Index] = bar
+                for field in (*ma, "hh42", "ll21", "atr20", "vol20d", "trend_speed"):
+                    self.assertLess(abs(getattr(bar, field) - getattr(row, field)), 1e-9, (symbol, row.Index, field))
+                self.assertLess(abs(raw_target_weight(bar) - row.target), 1e-9, (symbol, row.Index, "target"))
+            self.assertEqual(compute_snapshot(symbol, pd.DataFrame(bars)).open_time, bars[-1]["open_time"])
+
+        equity, minimum, step = D("100000"), D("5"), D("0.000001")
+        filters = dict.fromkeys((BTC, SOL), {"min_notional": minimum, "step_size": step})
+        rows = {sym: {row.Index: row for row in ref.itertuples()} for sym, ref in expected.items()}
+        prior, seen = {}, Counter()
+        for ts in sorted(rows[BTC].keys() & rows[SOL].keys()):
+            marks = {sym: rows[sym][ts] for sym in (BTC, SOL)}
+            bars = {sym: snapshots[sym][ts] for sym in marks}
+            bull = marks[BTC].close > marks[BTC].ma240
+            self.assertEqual(btc_regime_open(bars), bull, ts)
+            seen["bull" if bull else "bear"] += 1
+            _, entries, _ = evaluate_signals(bars, {}, filters, {}, equity)
+            expected_entries = {sym: float(equity) * row.target for sym, row in marks.items()
+                                if row.close > max(row.ma120, row.hh42) and row.trend_speed > 0
+                                and (sym == BTC or bull)}
+            self.assertEqual([(buy.symbol, buy.reason) for buy in entries], [(sym, ENTRY) for sym in expected_entries], ts)
+            for buy in entries:
+                self.assertAlmostEqual(float(buy.desired_usd), expected_entries[buy.symbol], delta=1e-7)
+                seen[f"entry_{buy.symbol}"] += 1
+
+            peaks = {sym: max(prior.get(sym, row.close), row.close) for sym, row in marks.items()}
+            for weight in (D("0.045"), None, D("0.36")):
+                expected_sells, expected_buys, holdings = [], {}, {}
+                for sym, row in marks.items():
+                    close, target = D(str(row.close)), D(str(row.target))
+                    cur = weight if weight is not None else max(D("0.01"), target)
+                    qty = cur * equity / close
+                    holdings[sym.removesuffix("USDT")] = {"total": qty, "free": qty}
+                    hard = ("DONCHIAN_21_LOW" if row.close < row.ll21 else
+                            "ATR_TRAILING_STOP" if row.close < peaks[sym] - 3.5 * row.atr20 else
+                            "TREND_SPEED_ZERO" if row.trend_speed == 0 else None)
+                    if hard:
+                        expected_sells.append(Sell(sym, qty // step * step, hard))
+                        seen[hard] += 1
+                    elif cur - target >= D("0.05"):
+                        trim = qty if target * equity < minimum else (cur - target) * equity / close
+                        expected_sells.append(Sell(sym, trim // step * step, "REBALANCE_TRIM"))
+                        seen["REBALANCE_TRIM"] += 1
+                    elif target - cur >= D("0.05"):
+                        expected_buys[sym] = (target - cur) * equity
+                        seen["REBALANCE_ADD"] += 1
+                    else:
+                        seen["HOLD"] += 1
+                sells, adds, actual_peaks = evaluate_signals(bars, holdings, filters, prior, equity)
+                self.assertEqual(actual_peaks, peaks, ts)
+                self.assertEqual(sells, expected_sells, (ts, weight))
+                self.assertEqual([(buy.symbol, buy.reason) for buy in adds],
+                                 [(sym, "REBALANCE_ADD") for sym in expected_buys], (ts, weight))
+                for buy in adds:
+                    self.assertAlmostEqual(buy.desired_usd, expected_buys[buy.symbol], delta=D("0.0000001"))
+            prior = {sym: peak for sym, peak in peaks.items()
+                     if not any(s.symbol == sym and s.reason != "REBALANCE_TRIM" for s in expected_sells)}
+        for case in ("bull", "bear", f"entry_{BTC}", f"entry_{SOL}", "HOLD", "REBALANCE_TRIM", "REBALANCE_ADD",
+                     "DONCHIAN_21_LOW", "ATR_TRAILING_STOP", "TREND_SPEED_ZERO"):
+            self.assertGreater(seen[case], 0, case)
 
 
 class EngineTests(unittest.TestCase):
-    symbol = "BTCUSDT"
-    bar = BarSnapshot(symbol, 0, BAR_MS - 1, 100, 102, 98, 100, 90, 95, 85, 2)
-    filters = {symbol: MARKET}
+    bar = BarSnapshot(BTC, 0, BAR_MS - 1, 100, 102, 98, 100, 90, 90, 90, 95, 85, 2, 0.4, 1.0)
+    filters = {BTC: MARKET}
 
     def test_dust_is_flat_and_can_enter_even_with_stale_high_peak(self):
-        bars = {self.symbol: self.bar}
-        for close in (100, 84):
+        for close in (100, 84, 95):
             with self.subTest(close=close):
-                bars[self.symbol] = replace(self.bar, close=close)
-                sells, candidates, peaks = evaluate_signals(bars, {"BTC": {"free": 0.04, "total": 0.049}},
-                                                           self.filters, {self.symbol: 200})
+                bar = replace(self.bar, close=close, trend_speed=1.0 if close > 90 else 0)
+                sells, candidates, peaks = evaluate_signals({BTC: bar}, {"BTC": {"free": 0.04, "total": 0.049}},
+                                                           self.filters, {BTC: 200}, D("400"))
                 self.assertEqual(sells, [])
-                self.assertEqual(candidates, [self.symbol] if close == 100 else [])
+                self.assertEqual(candidates, [Buy(BTC, D("100"), ENTRY)] if close == 100 else [])
                 self.assertEqual(peaks, {})
+
+    def test_btc_enters_below_ma240_and_gate_only_blocks_new_alt_positions(self):
+        bars = {BTC: replace(self.bar, ma240=100, trend_speed=2/3), SOL: replace(self.bar, symbol=SOL)}
+        filters = dict.fromkeys(bars, MARKET)
+        _, buys, _ = evaluate_signals(bars, {}, filters, {}, D("400"))
+        self.assertEqual([buy.symbol for buy in buys], [BTC])
+        for qty, expected in [(1, []), (0.2, [Buy(SOL, D("80"), "REBALANCE_ADD")])]:
+            sells, buys, peaks = evaluate_signals(bars, {"SOL": {"free": qty, "total": qty}}, filters, {}, D("400"))
+            self.assertEqual(sells, [])
+            self.assertEqual(buys[1:], expected)
+            self.assertEqual(peaks, {SOL: 100})
 
     def test_exit_conditions_are_strict_and_peak_only_ratchets_up(self):
         holdings = {"BTC": {"free": 2.149, "total": 2.25}}
-        for close, prior, ll, expected in [(84, 84, 85, "DONCHIAN_21_LOW"), (85, 85, 85, None),
-                                           (92, 100, 85, "ATR_TRAILING_STOP"), (93, 100, 85, None),
-                                           (101, 100, 85, None)]:
+        for close, prior, speed, expected in [(84, 100, 0, "DONCHIAN_21_LOW"), (85, 85, 2/3, None),
+                                             (92, 100, 0, "ATR_TRAILING_STOP"), (93, 100, 2/3, None),
+                                             (101, 100, 2/3, None), (99, 100, 0, "TREND_SPEED_ZERO")]:
             with self.subTest(close=close, prior=prior):
-                bars = {self.symbol: replace(self.bar, close=close, ll21=ll)}
-                sells, candidates, peaks = evaluate_signals(bars, holdings, self.filters, {self.symbol: prior})
-                self.assertEqual([(sell.quantity, sell.reason) for sell in sells],
-                                 [(D("2.10"), expected)] if expected else [])
+                bar = replace(self.bar, close=close, trend_speed=speed)
+                sells, candidates, peaks = evaluate_signals({BTC: bar}, holdings, self.filters, {BTC: prior}, D("1300"))
+                self.assertEqual(sells, [Sell(BTC, D("2.10"), expected)] if expected else [])
                 self.assertEqual(candidates, [])
-                self.assertEqual(peaks, {self.symbol: max(close, prior)})
+                self.assertEqual(peaks, {BTC: max(close, prior)})
+
+    def test_target_caps_low_or_zero_volatility_and_scales_high_vol_by_trend(self):
+        for vol, trend, target in [(0, 0, 0), (0, 1, 0.25), (0.3, 1/3, 0.25/3), (1, 2/3, 0.1), (1.5, 1, 0.1)]:
+            with self.subTest(vol=vol, trend=trend):
+                self.assertAlmostEqual(raw_target_weight(replace(self.bar, vol20d=vol, trend_speed=trend)), target)
+
+    def test_rebalance_deadband_is_absolute_and_includes_boundary(self):
+        for total, sell_qty, buy_usd in [(0.81, None, None), (1.19, None, None), (0.8, None, "20"),
+                                          (1.2, "0.20", None), (1.44, "0.40", None), (0.2, None, "80")]:
+            with self.subTest(total=total):
+                holdings = {"BTC": {"free": total - 0.1, "total": total}}
+                sells, buys, _ = evaluate_signals({BTC: self.bar}, holdings, self.filters, {}, D("400"))
+                self.assertEqual(sells, [Sell(BTC, D(sell_qty), "REBALANCE_TRIM")] if sell_qty else [])
+                self.assertEqual(buys, [Buy(BTC, D(buy_usd), "REBALANCE_ADD")] if buy_usd else [])
+
+    def test_trim_flattens_target_dust_and_skips_subminimum_partial_order(self):
+        bar = replace(self.bar, vol20d=5)
+        holdings = {"BTC": {"free": 0.549, "total": 0.65}}
+        sells, buys, _ = evaluate_signals({BTC: bar}, holdings, self.filters, {}, D("100"))
+        self.assertEqual((sells, buys), ([Sell(BTC, D("0.50"), "REBALANCE_TRIM")], []))
+        holdings["BTC"]["free"] = 0.049
+        sells, buys, _ = evaluate_signals({BTC: self.bar}, holdings, self.filters, {}, D("100"))
+        self.assertEqual((sells, buys), ([], []))
 
     def test_account_equity_includes_locked_cash_and_positions(self):
         balances = {"USDQ": {"free": 20, "locked": 7, "total": 27}, "USDT": {"total": 999},
@@ -142,22 +219,15 @@ class EngineTests(unittest.TestCase):
         marks = dict(zip(SYMBOLS, (400, 30, 10, 5)))
         self.assertEqual(account_equity(balances, marks, "USDQ", earn_usdt=63), D("300"))
 
-    def test_buy_budget_uses_quarter_equity_and_single_order_cap(self):
-        demand = [self.symbol]
-        for equity, settings, expected in [("400", Settings(), "100"),
-                                           ("400", Settings(max_order_usd=85), "85"),
-                                           ("800", Settings(), "150")]:
-            with self.subTest(equity=equity, cap=settings.max_order_usd):
-                self.assertEqual(buy_budgets(demand, D(equity), D("500"), settings), {self.symbol: D(expected)})
-
-    def test_buy_budgets_reserve_cash_scale_equally_and_honor_total_cap(self):
-        demand = list(SYMBOLS)
-        budgets = buy_budgets(demand, D("400"), D("400"), Settings())
-        self.assertEqual(budgets, dict.fromkeys(demand, D("99.50")))
-        budgets = buy_budgets(demand, D("400"), D("200"), Settings())
-        self.assertEqual(budgets, dict.fromkeys(demand, D("49.75")))
-        budgets = buy_budgets(demand, D("1000"), D("1000"), Settings())
-        self.assertEqual(budgets, dict.fromkeys(demand, D("125")))
+    def test_buy_budgets_cap_per_symbol_before_proportional_scaling(self):
+        demand = [Buy(BTC, D("200"), ENTRY), Buy(SOL, D("50"), "REBALANCE_ADD")]
+        for cash, settings, expected in [(500, Settings(), ("150", "50")),
+                                         (200, Settings(), ("149.25", "49.75")),
+                                         (500, Settings(max_total_order_usd=100), ("75", "25")),
+                                         (0, Settings(), ("0", "0"))]:
+            with self.subTest(cash=cash, total=settings.max_total_order_usd):
+                self.assertEqual(buy_budgets(demand, D(cash), settings), dict(zip((BTC, SOL), map(D, expected))))
+        self.assertEqual(buy_budgets([], D("400"), Settings()), {})
 
     def test_profit_skim_trigger_and_hwm_does_not_fall_on_losses(self):
         settings = Settings()

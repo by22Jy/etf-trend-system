@@ -20,7 +20,7 @@ from strategy import runner
 from tests.test_strategy import kline
 
 BTC, ETH, SOL, BNB = SYMBOLS
-BAR = 125 * BAR_MS
+BAR = 245 * BAR_MS
 MARKET = {"step_size": D("0.05"), "tick_size": D("0.05"), "min_qty": D("0.05"),
           "min_notional": D("5"), "status": "TRADING"}
 SUPPORTED_EARN = {"supported": True, "product_id": "test-product", "position_usdt": 390}
@@ -55,8 +55,8 @@ class RunnerTests(unittest.TestCase):
         self.candles()
 
     def candles(self, *, bar=BAR, **closes):
-        self.bars = {sym: [kline(i, 100) for i in range(bar // BAR_MS - 124, bar // BAR_MS)] +
-                     [kline(bar // BAR_MS, closes.get(sym, 100))] for sym in SYMBOLS}
+        self.bars = {sym: [kline(i, 100) for i in range(bar // BAR_MS - 244, bar // BAR_MS)] +
+                     [kline(bar // BAR_MS, closes.get(sym, 101 if sym == BTC else 100))] for sym in SYMBOLS}
         self.client.get_klines_4h.side_effect = lambda symbol, **_: self.bars[symbol]
 
     def cycle(self, *, live=True):
@@ -95,23 +95,25 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("last_completed_bar_ms", state)
         self.assertEqual([(r["side"], r["mode"], r["status"]) for r in read_rows(self.audit)],
                          [("REDEEM", "DRY_RUN", "DRY_RUN"), ("BUY", "DRY_RUN", "DRY_RUN")])
-        self.assertIn("权益 400.00 USDT", self.cli("--mode", "status"))
-        self.assertIn("SOLUSDT 空仓", self.cli("--mode", "status"))
+        status = self.cli("--mode", "status")
+        for text in ("权益 400.00 USDT", "BTC 40日门控：开启", "vs MA240", "SOLUSDT 空仓", "0.00%/25.00%",
+                     "三速趋势 3/3", "20 日年化波动率", "涨至突破线", "跌至止损线", "抽水高水位 400.00"):
+            self.assertIn(text, status)
 
     def test_cli_live_sells_then_refreshes_on_partial_fill_before_buy_with_ioc_precision(self):
         self.settings = replace(self.settings, max_order_usd=90)
-        self.candles(BTCUSDT=90, SOLUSDT=110)
-        self.client.get_account_balances.side_effect = [balances(3, BTC=2.677), balances(105, BTC=1.677),
-                                                        balances(44.85, BTC=1.677, SOL=0.60)]
+        self.candles(ETHUSDT=90, SOLUSDT=110)
+        self.client.get_account_balances.side_effect = [balances(3, ETH=2.677), balances(105, ETH=1.677),
+                                                        balances(44.85, ETH=1.677, SOL=0.60)]
         self.client.place_ioc_limit_order.side_effect = [{"status": "EXPIRED", "executedQty": "1"}, {"status": "FILLED"}]
         self.cli("--live")
-        btc_id, sol_id = build_client_order_id(BAR, BTC, "SELL"), build_client_order_id(BAR, SOL, "BUY")
+        eth_id, sol_id = build_client_order_id(BAR, ETH, "SELL"), build_client_order_id(BAR, SOL, "BUY")
         operations = [c for c in self.client.mock_calls if c[0] in
                       {"get_account_balances", "place_ioc_limit_order", "get_order_by_client_id"}]
         self.assertEqual(operations, [
             call.get_account_balances(),
-            call.get_order_by_client_id(BTC, btc_id),
-            call.place_ioc_limit_order(BTC, "SELL", D("2.65"), D("99.80"), btc_id),
+            call.get_order_by_client_id(ETH, eth_id),
+            call.place_ioc_limit_order(ETH, "SELL", D("2.65"), D("99.80"), eth_id),
             call.get_account_balances(),
             call.get_order_by_client_id(SOL, sol_id),
             call.place_ioc_limit_order(SOL, "BUY", D("0.60"), D("100.25"), sol_id),
@@ -169,12 +171,15 @@ class RunnerTests(unittest.TestCase):
             self.cycle()
         self.client.place_ioc_limit_order.assert_not_called()
 
-    def test_ambiguous_submit_persists_intent_and_blocks_same_and_later_bar_until_reconciled(self):
+    def test_ambiguous_submit_persists_add_reason_and_blocks_same_and_later_bar_until_reconciled(self):
         self.candles(SOLUSDT=110)
+        self.client.get_account_balances.return_value = balances(389, SOL=0.1)
         cid = build_client_order_id(BAR, SOL, "BUY")
 
         def timed_out(*args):
-            self.assertEqual(read_json_safe(self.state)["pending_cycle"]["attempted"], [cid])
+            plan = read_json_safe(self.state)["pending_cycle"]
+            self.assertEqual(plan["attempted"], [cid])
+            self.assertEqual(plan["buys"], [[SOL, "89", "REBALANCE_ADD"]])
             raise BinanceApiError("timeout")
 
         self.client.place_ioc_limit_order.side_effect = timed_out
@@ -189,11 +194,48 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("last_completed_bar_ms", read_json_safe(self.state))
         self.assertEqual(read_json_safe(self.state)["pending_cycle"]["attempted"], [cid])
 
-        self.client.get_order_by_client_id.return_value = {"status": "FILLED", "executedQty": "0.95"}
-        self.client.get_account_balances.return_value = balances(305, SOL=0.95)
+        self.client.get_order_by_client_id.return_value = {"status": "FILLED", "executedQty": "0.85"}
+        self.client.get_account_balances.return_value = balances(304, SOL=0.95)
         self.assertEqual(self.cycle()["status"], "COMPLETED")
         self.client.place_ioc_limit_order.assert_called_once()
         self.assertNotIn("pending_cycle", read_json_safe(self.state))
+
+    def test_same_bar_resume_reuses_budget_and_preserves_rebalance_add_in_audit(self):
+        cid = build_client_order_id(BAR, SOL, "BUY")
+        atomic_write_json(self.state, {"pending_cycle": {"bar_open_ms": BAR, "peaks": {SOL: 110},
+                                                       "buys": [(SOL, "89", "REBALANCE_ADD")], "attempted": [cid]}})
+        self.client.get_order_by_client_id.return_value = {"status": "FILLED", "executedQty": "0.85"}
+        self.client.get_account_balances.return_value = balances(304, SOL=0.95)
+        self.assertEqual(self.cycle()["status"], "COMPLETED")
+        row, = read_rows(self.audit)
+        self.assertEqual((row["reason"], row["status"], row["detail"]), ("REBALANCE_ADD", "FILLED", "REUSED"))
+        self.client.get_order_by_client_id.assert_called_once_with(SOL, cid)
+        self.client.place_ioc_limit_order.assert_not_called()
+
+    def test_v1_pending_buy_plans_resume_with_original_entry_reason(self):
+        for extra, qty in [({}, "0.95"), ({"buys": {SOL: "70"}}, "0.65")]:
+            with self.subTest(extra=extra):
+                plan = {"bar_open_ms": BAR, "sells": [], "candidates": [SOL], "peaks": {}, "attempted": [], **extra}
+                atomic_write_json(self.state, {"pending_cycle": plan})
+                self.client.place_ioc_limit_order.reset_mock()
+                row, = self.cycle()["actions"]
+                self.assertEqual((row["symbol"], row["reason"]), (SOL, "DONCHIAN_42_HIGH_MA120"))
+                self.client.place_ioc_limit_order.assert_called_once_with(
+                    SOL, "BUY", D(qty), D("100.25"), build_client_order_id(BAR, SOL, "BUY"),
+                )
+
+    def test_rebalance_trim_refreshes_cash_before_rebalance_add(self):
+        self.candles(ETHUSDT=110, SOLUSDT=110)
+        self.client.get_account_balances.side_effect = [balances(10, locked=148, ETH=0.2, SOL=2),
+                                                        balances(110, locked=148, ETH=0.2, SOL=0.95),
+                                                        balances(35, locked=148, ETH=0.95, SOL=0.95)]
+        result = self.cycle()
+        self.assertEqual([(r["symbol"], r["reason"]) for r in result["actions"]],
+                         [(SOL, "REBALANCE_TRIM"), (ETH, "REBALANCE_ADD")])
+        self.assertEqual(self.client.place_ioc_limit_order.call_args_list, [
+            call(SOL, "SELL", D("1.05"), D("99.80"), build_client_order_id(BAR, SOL, "SELL")),
+            call(ETH, "BUY", D("0.75"), D("100.25"), build_client_order_id(BAR, ETH, "BUY")),
+        ])
 
     def test_wide_spread_blocks_only_its_symbol_without_taking_other_candidates_budget(self):
         self.candles(BTCUSDT=110, SOLUSDT=110)

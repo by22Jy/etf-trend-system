@@ -8,12 +8,12 @@ from common.store import acquire_account_lock, append_csv_row, atomic_write_json
 from exchange.binance_spot import build_client_order_id, floor_to_step, format_decimal, round_price_to_tick
 from notifier import send_webhook
 from settings import (
-    ASSET_BY_SYMBOL, ATR_STOP_MULT, EXECUTION_AUDIT_FILE, KLINE_FETCH_LIMIT, LOCK_FILE,
+    ASSET_BY_SYMBOL, ATR_STOP_MULT, BTC_REGIME_MA_WINDOW, EXECUTION_AUDIT_FILE, KLINE_FETCH_LIMIT, LOCK_FILE,
     SKIM_AUDIT_FILE, STATE_FILE, Settings,
 )
 from strategy.engine import (
-    SKIM_STATE_FIELDS, ZERO, account_equity, apply_ack_skim, balance, buy_budgets, decimal,
-    evaluate_profit_skim, evaluate_signals, held,
+    ENTRY_REASON, SKIM_STATE_FIELDS, ZERO, Buy, account_equity, apply_ack_skim, balance, btc_regime_open,
+    buy_budgets, decimal, evaluate_profit_skim, evaluate_signals, held, raw_target_weight,
 )
 from strategy.indicators import compute_snapshot
 
@@ -60,14 +60,12 @@ def _terms(side, size, book, market, settings):
     return price, qty, ""
 
 
-def _fund_buys(client, settings, candidates, balances, marks, earn, books, filters, live, record):
+def _fund_buys(client, settings, candidates, balances, earn, books, filters, live, record):
     free = balance(balances, settings.quote_asset)
     position = decimal(earn.get("position_usdt", 0))
     product = earn.get("product_id") if earn["supported"] else None
-    equity = account_equity(balances, marks, settings.quote_asset, position)
-    candidate_slots = dict.fromkeys(candidates, ZERO)
-    eligible = [sym for sym in candidates if not _spread_too_wide(books[sym], settings)]
-    budgets = candidate_slots | buy_budgets(eligible, equity, free + (position if product else ZERO), settings)
+    eligible = [buy for buy in candidates if not _spread_too_wide(books[buy.symbol], settings)]
+    budgets = buy_budgets(eligible, free + (position if product else ZERO), settings)
     needed = sum(budget for sym, budget in budgets.items()
                  if not _terms("BUY", budget, books[sym], filters[sym], settings)[2])
     usable_fraction = 1 - decimal(settings.cash_reserve_pct)
@@ -94,7 +92,7 @@ def _fund_buys(client, settings, candidates, balances, marks, earn, books, filte
            status="CONFIRMED" if confirmed else "WARNING",
            detail="" if confirmed else "Simple Earn 赎回未确认足额到账，按实际现货余额下单")
     if not confirmed:
-        budgets = candidate_slots | buy_budgets(eligible, equity, free, settings)
+        budgets = buy_budgets(eligible, free, settings)
     if not earn["supported"]:
         record(side="REDEEM", reason="EARN_BALANCE_UNAVAILABLE", status="WARNING",
                detail="Simple Earn 余额不可核实，本轮不评估抽水或申购")
@@ -158,10 +156,12 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
     marks = {sym: bar.close for sym, bar in bars.items()}
     peak_key = "peak_close" if live else "dry_run_peak_close"
     if not plan:
+        equity = account_equity(balances, marks, settings.quote_asset, earn.get("position_usdt", 0))
         sells, candidates, peaks = evaluate_signals(bars, balances, filters,
-                                                   state.get(peak_key, state.get("peak_close", {})))
+                                                   state.get(peak_key, state.get("peak_close", {})), equity)
         plan = {"bar_open_ms": bar_ms, "sells": [(s.symbol, format_decimal(s.quantity), s.reason) for s in sells],
-                "candidates": candidates, "peaks": peaks, "attempted": []}
+                "candidates": [(b.symbol, format_decimal(b.desired_usd), b.reason) for b in candidates],
+                "peaks": peaks, "attempted": []}
         if live:
             state["pending_cycle"] = plan
             atomic_write_json(state_path, state)
@@ -206,16 +206,25 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
             sold = execute(symbol, "SELL", decimal(qty), reason) or sold
         if sold:
             balances = client.get_account_balances()
+        pending = plan["candidates"]
+        if pending and isinstance(pending[0], str):  # v1 plan without budgets yet.
+            desired = account_equity(balances, marks, settings.quote_asset, earn.get("position_usdt", 0)) / 4
+            candidates = [Buy(symbol, desired, ENTRY_REASON) for symbol in pending]
+        else:
+            candidates = [Buy(symbol, decimal(desired), reason) for symbol, desired, reason in pending]
         budgets, balances, earn, earn_settled = _fund_buys(
-            client, settings, plan["candidates"], balances, marks, earn, books, filters, live, record,
+            client, settings, candidates, balances, earn, books, filters, live, record,
         )
-        plan["buys"] = {sym: format_decimal(budget) for sym, budget in budgets.items()}
+        plan["buys"] = [(b.symbol, format_decimal(budgets.get(b.symbol, ZERO)), b.reason) for b in candidates]
         if live:
             atomic_write_json(state_path, state)
 
+    buys = plan["buys"]
+    if isinstance(buys, dict):  # v1 persisted budgets without reasons.
+        buys = [(symbol, budget, ENTRY_REASON) for symbol, budget in buys.items()]
     bought = False
-    for symbol, budget in plan["buys"].items():
-        bought = execute(symbol, "BUY", decimal(budget), "DONCHIAN_42_HIGH_MA120") or bought
+    for symbol, budget, reason in buys:
+        bought = execute(symbol, "BUY", decimal(budget), reason) or bought
     if bought:
         balances = client.get_account_balances()
 
@@ -278,14 +287,20 @@ def show_status(client, settings: Settings, state_path: Path = STATE_FILE):
     print(f"权益 {equity:.2f} USDT | 现货可用 {free:.2f} USDT | Earn {earn.get('position_usdt', 0):.2f} USDT")
     if settings.enable_simple_earn and not earn["supported"]:
         print(f"Simple Earn 不可用：{earn.get('reason', '')}")
+    btc = bars["BTCUSDT"]
+    gate = "开启" if btc_regime_open(bars) else "关闭"
+    print(f"BTC 40日门控：{gate}（BTC 收盘 {btc.close:g} vs MA{BTC_REGIME_MA_WINDOW} {btc.ma240:g}）")
     peaks = state.get("peak_close", state.get("dry_run_peak_close", {}))
     for sym, bar in bars.items():
         qty = balance(balances, ASSET_BY_SYMBOL[sym], "total")
+        current = qty * decimal(bar.close) / equity if equity > ZERO else ZERO
         entry = max(bar.hh42, bar.ma120)
         peak = max(peaks.get(sym) or bar.close, bar.close)
-        stop = max(bar.ll21, peak - ATR_STOP_MULT * bar.atr20)
+        stop = max(bar.ll21, peak - ATR_STOP_MULT * bar.atr20, min(bar.ma60, bar.ma120, bar.ma240))
         position = "持仓" if held(bar, balances, filters) else "空仓"
         print(f"{sym} {position} {format_decimal(qty)} | 收盘 {bar.close:g} | "
+              f"当前/目标占比 {current:.2%}/{raw_target_weight(bar):.2%} | "
+              f"三速趋势 {round(3 * bar.trend_speed)}/3 | 20 日年化波动率 {bar.vol20d:.2%} | "
               f"涨至突破线 {entry / bar.close - 1:+.2%} | 跌至止损线 {1 - stop / bar.close:+.2%}")
     threshold = skim["trigger_equity_usd"]
     progress = f"{float(equity) / threshold:.2%}" if threshold > 0 else "—"
