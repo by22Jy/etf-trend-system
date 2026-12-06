@@ -105,6 +105,11 @@ class RuntimeSettings:
     earn_min_apr_advantage: float = 0.015      # 跨稳定币搬运最小年化利差门槛 (+1.5%)
     earn_min_move_usd: float = 100.0           # 跨稳定币单次搬运最小金额 ($100)
     earn_max_single_swap_usd: float = 2000.0   # 单笔稳定币互换硬熔断上限 ($2000)
+    shared_ledger_file: str = ""
+
+    @property
+    def shared_ledger_path(self) -> Path | None:
+        return LIVE_DIR / self.shared_ledger_file if self.shared_ledger_file else None
 
     def get_earn_cap(self, asset: str) -> float:
         caps = self.earn_coin_caps if self.earn_coin_caps is not None else DEFAULT_EARN_COIN_CAPS
@@ -181,6 +186,7 @@ def load_runtime_settings() -> RuntimeSettings:
         earn_min_apr_advantage=float(os.environ.get("EARN_MIN_APR_ADVANTAGE", "0.015")),
         earn_min_move_usd=float(os.environ.get("EARN_MIN_MOVE_USD", "100")),
         earn_max_single_swap_usd=float(os.environ.get("EARN_MAX_SINGLE_SWAP_USD", "2000")),
+        shared_ledger_file=os.environ.get("SHARED_LEDGER_FILE", "").strip(),
     )
 
 

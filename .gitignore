@@ -12,6 +12,8 @@ state.json
 state.json.tmp
 earn_state.json
 earn_state.json.tmp
+shared_cash_ledger.json
+shared_cash_ledger.json.tmp
 pending_plan.json
 portfolio_state.json
 .live_bot.lock

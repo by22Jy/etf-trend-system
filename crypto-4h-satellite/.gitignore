@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 *.pyo
 .crypto_bot.lock
+shared_cash_ledger.json
 state.json
 logs/
 *.tmp

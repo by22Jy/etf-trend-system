@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 
 import requests
 
-from settings import ASSET_BY_SYMBOL, INTERVAL, QUOTE_ASSET, Settings
+from settings import BASE_ASSETS, INTERVAL, Settings
 
 
 class BinanceApiError(RuntimeError):
@@ -207,7 +207,7 @@ class BinanceSpotClient:
     def get_account_balances(self) -> dict[str, dict[str, float]]:
         data = self._request("GET", "/api/v3/account", signed=True)
         balances = {asset: {"free": 0.0, "locked": 0.0, "total": 0.0}
-                    for asset in (QUOTE_ASSET, *ASSET_BY_SYMBOL.values())}
+                    for asset in (self.settings.quote_asset, *BASE_ASSETS)}
         for row in data["balances"]:
             asset = row["asset"]
             free, locked = Decimal(row["free"]), Decimal(row["locked"])
@@ -234,25 +234,24 @@ class BinanceSpotClient:
             "newClientOrderId": client_order_id,
         }, signed=True)
 
-    def probe_simple_earn_usdt(self) -> dict:
+    def get_order_fills(self, symbol: str, order_id: int) -> list[dict]:
+        return self._request("GET", "/api/v3/myTrades", {
+            "symbol": symbol, "orderId": order_id, "limit": 1000,
+        }, signed=True)
+
+    def probe_simple_earn(self, asset: str = "USDT") -> dict:
         try:
-            products = self._request("GET", "/sapi/v1/simple-earn/flexible/list", {"asset": "USDT"}, signed=True)
-            positions = self._request("GET", "/sapi/v1/simple-earn/flexible/position", {"asset": "USDT"}, signed=True)
+            products = self._request("GET", "/sapi/v1/simple-earn/flexible/list", {"asset": asset}, signed=True)
+            positions = self._request("GET", "/sapi/v1/simple-earn/flexible/position", {"asset": asset}, signed=True)
             product_rows = products.get("rows") if isinstance(products, dict) else None
             position_rows = positions.get("rows") if isinstance(positions, dict) else None
             if not isinstance(product_rows, list) or not isinstance(position_rows, list):
                 raise BinanceApiError("unexpected Simple Earn response format")
-            product = next(
-                (row for row in product_rows if isinstance(row, dict) and row.get("asset") == "USDT" and row.get("canPurchase")),
-                None,
-            )
+            matching = [row for row in product_rows if isinstance(row, dict) and row.get("asset") == asset
+                        and (asset != "USDC" or row.get("productId") == "USDC001")]
+            product = next((row for row in matching if row.get("canPurchase")), matching[0] if matching else None)
             if product is None:
-                product = next(
-                    (row for row in product_rows if isinstance(row, dict) and row.get("asset") == "USDT"),
-                    None,
-                )
-            if product is None:
-                raise BinanceApiError("no USDT flexible product returned")
+                raise BinanceApiError(f"no {asset} flexible product returned")
             product_id = product["productId"]
             apr = float(product["latestAnnualPercentageRate"])
             amounts = [float(row["totalAmount"]) for row in position_rows]
@@ -268,11 +267,17 @@ class BinanceSpotClient:
             reason = f"{exc} (code={code})" if code is not None else str(exc)
             return {"supported": False, "product_id": None, "apr": 0.0, "position_usdt": 0.0, "reason": reason}
 
-    def subscribe_simple_earn_usdt(self, product_id: str, amount: float) -> dict:
+    def probe_simple_earn_usdt(self) -> dict:
+        return self.probe_simple_earn()
+
+    def subscribe_simple_earn(self, product_id: str, amount: float) -> dict:
         return self._earn_write("subscribe", product_id, amount)
 
-    def redeem_simple_earn_usdt(self, product_id: str, amount: float) -> dict:
+    def redeem_simple_earn(self, product_id: str, amount: float) -> dict:
         return self._earn_write("redeem", product_id, amount)
+
+    subscribe_simple_earn_usdt = subscribe_simple_earn
+    redeem_simple_earn_usdt = redeem_simple_earn
 
     def _earn_write(self, operation: str, product_id: str, amount: float) -> dict:
         value = Decimal(str(amount))

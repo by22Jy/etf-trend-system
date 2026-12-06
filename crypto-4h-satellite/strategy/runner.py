@@ -4,16 +4,20 @@ from datetime import datetime, timezone
 from decimal import ROUND_UP
 from pathlib import Path
 
+from common.shared_ledger import (
+    apply_auto_skim_to_ledger, apply_satellite_fill, init_shared_ledger, preview_auto_skim_amount,
+    read_shared_ledger, record_shared_deposit,
+)
 from common.store import acquire_account_lock, append_csv_row, atomic_write_json, read_json_safe
 from exchange.binance_spot import build_client_order_id, floor_to_step, format_decimal, round_price_to_tick
 from notifier import send_webhook
 from settings import (
-    ASSET_BY_SYMBOL, ATR_STOP_MULT, BTC_REGIME_MA_WINDOW, EXECUTION_AUDIT_FILE, KLINE_FETCH_LIMIT, LOCK_FILE,
+    ASSET_BY_SYMBOL, ATR_STOP_MULT, BTC_REGIME_MA_WINDOW, EXECUTION_AUDIT_FILE, KLINE_FETCH_LIMIT,
     SKIM_AUDIT_FILE, STATE_FILE, Settings,
 )
 from strategy.engine import (
     ENTRY_REASON, SKIM_STATE_FIELDS, ZERO, Buy, account_equity, apply_ack_skim, balance, btc_regime_open,
-    buy_budgets, decimal, evaluate_profit_skim, evaluate_signals, held, raw_target_weight,
+    btc_bar, buy_budgets, decimal, evaluate_profit_skim, evaluate_signals, held, holdings_equity, raw_target_weight,
 )
 from strategy.indicators import compute_snapshot
 
@@ -35,7 +39,48 @@ def _bars(client, settings):
 
 
 def _earn(client, settings):
-    return client.probe_simple_earn_usdt() if settings.enable_simple_earn else {"supported": False}
+    if not settings.enable_simple_earn:
+        return {"supported": False}
+    if settings.quote_asset == "USDT" and settings.shared_ledger_path is None:
+        return client.probe_simple_earn_usdt()
+    return client.probe_simple_earn(settings.quote_asset)
+
+
+def _shared_ledger(path):
+    if path is None:
+        return None
+    ledger = read_shared_ledger(path)
+    if ledger is None:
+        raise FileNotFoundError(f"共享账本尚未初始化: {path}")
+    return ledger
+
+
+def _quote_pool(balances, quote, earn):
+    return balance(balances, quote, "total") + decimal(earn.get("position_usdt", 0))
+
+
+def _equity(balances, prices, quote, earn, ledger):
+    if ledger is None:
+        return account_equity(balances, prices, quote, earn.get("position_usdt", 0))
+    cash = min(decimal(ledger["satellite_cash_usd"]), _quote_pool(balances, quote, earn))
+    return cash + holdings_equity(balances, prices)
+
+
+def _apply_order_fill(client, path, ledger, symbol, cid, side, order):
+    quote_qty = decimal(order.get("cummulativeQuoteQty") or "0")
+    if quote_qty <= ZERO or cid in ledger["applied_cids"]:
+        return ledger, ZERO
+    fills = order.get("fills")
+    if not fills and "orderId" in order:
+        # GET /order omits commissions; recover them before spending from the ledger again.
+        fills = client.get_order_fills(symbol, order["orderId"])
+        if not fills or sum(decimal(fill["qty"]) for fill in fills) != decimal(order["executedQty"]):
+            raise RuntimeError(f"{cid} 成交明细不完整，停止更新账本")
+    quote = symbol[len(ASSET_BY_SYMBOL[symbol]):]
+    fee = sum(decimal(fill["commission"]) for fill in (fills or ()) if fill.get("commissionAsset") == quote)
+    net_quote = quote_qty + fee if side == "BUY" else max(ZERO, quote_qty - fee)
+    ledger, _ = apply_satellite_fill(path, cid, side, net_quote)
+    return ledger, net_quote
 
 
 def _spread_too_wide(book, settings):
@@ -60,25 +105,33 @@ def _terms(side, size, book, market, settings):
     return price, qty, ""
 
 
-def _fund_buys(client, settings, candidates, balances, earn, books, filters, live, record):
+def _fund_buys(client, settings, candidates, balances, earn, books, filters, live, record, sat_cash=None):
     free = balance(balances, settings.quote_asset)
     position = decimal(earn.get("position_usdt", 0))
     product = earn.get("product_id") if earn["supported"] else None
     eligible = [buy for buy in candidates if not _spread_too_wide(books[buy.symbol], settings)]
-    budgets = buy_budgets(eligible, free + (position if product else ZERO), settings)
+    available = free + (position if product else ZERO)
+    if sat_cash is not None:
+        available = min(sat_cash, available)
+    budgets = buy_budgets(eligible, available, settings)
     needed = sum(budget for sym, budget in budgets.items()
                  if not _terms("BUY", budget, books[sym], filters[sym], settings)[2])
     usable_fraction = 1 - decimal(settings.cash_reserve_pct)
-    if not product or needed <= free * usable_fraction:
+    spot_fraction = usable_fraction if sat_cash is None else 1
+    if not product or needed <= free * spot_fraction:
         return budgets, balances, earn, True
 
-    deficit = min(position, (needed / usable_fraction - free).quantize(decimal("0.00000001"), rounding=ROUND_UP))
+    deficit = min(position, (needed / spot_fraction - free).quantize(decimal("0.00000001"), rounding=ROUND_UP))
+    if sat_cash is not None:
+        deficit = min(deficit, sat_cash - free)
     if not live:
         record(side="REDEEM", quantity=deficit, reason="BUY_CASH_SHORTFALL", status="DRY_RUN")
         return budgets, balances, earn, True
 
     try:
-        response = client.redeem_simple_earn_usdt(product, float(deficit))
+        redeem = (client.redeem_simple_earn_usdt if settings.quote_asset == "USDT" and sat_cash is None
+                  else client.redeem_simple_earn)
+        response = redeem(product, float(deficit))
         if response.get("success") is False:
             raise RuntimeError("API 未确认赎回")
     except Exception as exc:
@@ -87,12 +140,12 @@ def _fund_buys(client, settings, candidates, balances, earn, books, filters, liv
     balances = client.get_account_balances()
     earn = _earn(client, settings)
     free = balance(balances, settings.quote_asset)
-    confirmed = free * usable_fraction >= needed
+    confirmed = free * spot_fraction >= needed
     record(side="REDEEM", quantity=deficit, reason="BUY_CASH_SHORTFALL",
            status="CONFIRMED" if confirmed else "WARNING",
            detail="" if confirmed else "Simple Earn 赎回未确认足额到账，按实际现货余额下单")
     if not confirmed:
-        budgets = buy_budgets(eligible, free, settings)
+        budgets = buy_budgets(eligible, free if sat_cash is None else min(free, sat_cash), settings)
     if not earn["supported"]:
         record(side="REDEEM", reason="EARN_BALANCE_UNAVAILABLE", status="WARNING",
                detail="Simple Earn 余额不可核实，本轮不评估抽水或申购")
@@ -100,7 +153,8 @@ def _fund_buys(client, settings, candidates, balances, earn, books, filters, liv
 
 
 def run_cycle(client, settings: Settings, live=False, state_path: Path = STATE_FILE,
-              audit_path: Path = EXECUTION_AUDIT_FILE, lock_path: Path = LOCK_FILE, *, force_notify=False):
+              audit_path: Path = EXECUTION_AUDIT_FILE, lock_path: Path | None = None, *, force_notify=False,
+              skim_audit_path: Path = SKIM_AUDIT_FILE):
     mode = "实盘" if live else "DRY_RUN 模拟"
     bar_ms = None
     rows = []
@@ -112,8 +166,10 @@ def run_cycle(client, settings: Settings, live=False, state_path: Path = STATE_F
         rows.append(row)
 
     try:
-        with acquire_account_lock(lock_path):
+        with acquire_account_lock(settings.effective_lock_path if lock_path is None else lock_path):
             try:
+                ledger_path = settings.shared_ledger_path
+                ledger = _shared_ledger(ledger_path)
                 bars = _bars(client, settings)
                 if len({(bar.open_time, bar.close_time) for bar in bars.values()}) != 1:
                     times = ", ".join(f"{s}={bar.open_time}/{bar.close_time}" for s, bar in bars.items())
@@ -126,7 +182,7 @@ def run_cycle(client, settings: Settings, live=False, state_path: Path = STATE_F
                         _notify(settings, f"4H 卫星 · {mode} · 测试通知", "本根已处理，未重复执行。", "blue")
                     return {"status": "SKIPPED", "bar_open_ms": bar_ms, "actions": rows}
                 return _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_ms, state,
-                                      completed_key, mode, record, rows)
+                                      completed_key, mode, record, rows, ledger_path, ledger, skim_audit_path)
             except Exception as exc:
                 try:
                     record(status="ERROR", detail=str(exc))
@@ -139,16 +195,23 @@ def run_cycle(client, settings: Settings, live=False, state_path: Path = STATE_F
 
 
 def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_ms, state,
-                   completed_key, mode, record, rows):
+                   completed_key, mode, record, rows, ledger_path, ledger, skim_audit_path):
+    quote = settings.quote_asset
     plan = state.get("pending_cycle") if live else None
     if plan and plan["bar_open_ms"] != bar_ms:
         for cid in plan["attempted"]:
             symbol = cid.split("_")[2]  # c4h_<bar_open_ms>_<SYMBOL>_<SIDE>
+            if ledger is not None and symbol not in bars:
+                raise ValueError(f"{symbol} 不属于当前结算币交易对，无法恢复旧执行计划")
             order = client.get_order_by_client_id(symbol, cid)
             if not order or order.get("status") not in FINAL_ORDER_STATUSES:
                 raise RuntimeError(f"{cid} 上一根 K 线的订单尚未确认结束，不重发")
+            if ledger is not None:
+                side = "BUY" if cid.endswith("_B") else "SELL"
+                ledger, _ = _apply_order_fill(client, ledger_path, ledger, symbol, cid, side, order)
         plan = None
     balances = client.get_account_balances()
+    free_quote = balance(balances, quote)
     filters = client.get_exchange_filters(list(bars))
     books = {sym: client.get_book_ticker(sym) for sym in bars}
     earn = _earn(client, settings)
@@ -156,7 +219,7 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
     marks = {sym: bar.close for sym, bar in bars.items()}
     peak_key = "peak_close" if live else "dry_run_peak_close"
     if not plan:
-        equity = account_equity(balances, marks, settings.quote_asset, earn.get("position_usdt", 0))
+        equity = _equity(balances, marks, quote, earn, ledger)
         sells, candidates, peaks = evaluate_signals(bars, balances, filters,
                                                    state.get(peak_key, state.get("peak_close", {})), equity)
         plan = {"bar_open_ms": bar_ms, "sells": [(s.symbol, format_decimal(s.quantity), s.reason) for s in sells],
@@ -167,6 +230,9 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
             atomic_write_json(state_path, state)
 
     def execute(symbol, side, size, reason):
+        nonlocal ledger, free_quote
+        if ledger is not None and symbol not in bars:
+            raise ValueError(f"{symbol} 不属于当前结算币交易对，无法恢复旧执行计划")
         cid = build_client_order_id(bar_ms, symbol, side)
         row = {"symbol": symbol, "side": side, "reason": reason, "client_order_id": cid}
         order = client.get_order_by_client_id(symbol, cid) if live else None
@@ -176,6 +242,10 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
                 raise RuntimeError(f"{cid} 上次提交结果未知且暂未查到订单，不重发")
             if side == "SELL":
                 size = min(size, balance(balances, ASSET_BY_SYMBOL[symbol]))
+            elif live and ledger is not None:
+                reserve = max(ZERO, decimal(settings.cash_reserve_pct))
+                spendable = decimal(ledger["satellite_cash_usd"]) * (1 - reserve)
+                size = min(size, spendable, free_quote)
             price, qty, blocked = _terms(side, size, books[symbol], filters[symbol], settings)
             row.update(price=price, quantity=qty)
             if blocked or not live:
@@ -195,6 +265,10 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
                 plan["attempted"].append(cid)
                 atomic_write_json(state_path, state)
             raise RuntimeError(f"{cid} 的 IOC 订单状态 {status} 尚未确认结束")
+        if ledger is not None:
+            ledger, net_quote = _apply_order_fill(client, ledger_path, ledger, symbol, cid, side, order)
+            if side == "BUY" and not reused:
+                free_quote = max(ZERO, free_quote - net_quote)
         if status == "REJECTED":
             record(**row, status="WARNING", detail="交易所拒绝 IOC 订单")
         return True
@@ -208,13 +282,15 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
             balances = client.get_account_balances()
         pending = plan["candidates"]
         if pending and isinstance(pending[0], str):  # v1 plan without budgets yet.
-            desired = account_equity(balances, marks, settings.quote_asset, earn.get("position_usdt", 0)) / 4
+            desired = _equity(balances, marks, quote, earn, ledger) / 4
             candidates = [Buy(symbol, desired, ENTRY_REASON) for symbol in pending]
         else:
             candidates = [Buy(symbol, decimal(desired), reason) for symbol, desired, reason in pending]
         budgets, balances, earn, earn_settled = _fund_buys(
             client, settings, candidates, balances, earn, books, filters, live, record,
+            decimal(ledger["satellite_cash_usd"]) if ledger is not None else None,
         )
+        free_quote = balance(balances, quote)
         plan["buys"] = [(b.symbol, format_decimal(budgets.get(b.symbol, ZERO)), b.reason) for b in candidates]
         if live:
             atomic_write_json(state_path, state)
@@ -228,16 +304,35 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
     if bought:
         balances = client.get_account_balances()
 
-    equity = account_equity(balances, marks, settings.quote_asset, earn.get("position_usdt", 0))
+    equity = _equity(balances, marks, quote, earn, ledger)
     skim = None
+    skim_preview = None
     if not earn_was_supported or earn["supported"]:
-        skim = evaluate_profit_skim(equity, state, settings)
-        state.setdefault("skim_hwm_usd", skim["hwm_usd"])
+        if ledger is None:
+            skim = evaluate_profit_skim(equity, state, settings)
+            state.setdefault("skim_hwm_usd", skim["hwm_usd"])
+        elif live:
+            previous_hwm = ledger["skim_hwm_usd"]
+            ledger, event = apply_auto_skim_to_ledger(ledger_path, equity)
+            if event is not None:
+                amount = event["actual_skim_usd"]
+                append_csv_row(skim_audit_path, SKIM_HEADERS, {
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(), "actual_amount_usd": amount,
+                    "current_equity_usd": float(equity), "previous_hwm_usd": previous_hwm, **event,
+                })
+                _notify(settings, "4H 卫星 · 自动抽水",
+                        f"已从卫星现金账本划转 **{amount:.2f} {quote}** 到美股主仓可用现金，无需手动操作。"
+                        f"\n新高水位 {event['skim_hwm_usd']:.2f} {quote}。", "orange")
+                equity = _equity(balances, marks, quote, earn, ledger)
+        else:
+            skim_preview = float(preview_auto_skim_amount(ledger, equity))
     if live and earn_settled and earn["supported"] and earn.get("product_id"):
-        idle = balance(balances, settings.quote_asset) - decimal(settings.earn_min_keep_spot_usd)
+        idle = balance(balances, quote) - decimal(settings.earn_min_keep_spot_usd)
         if idle > ZERO and idle >= decimal(settings.earn_min_subscribe_usd):
             try:
-                response = client.subscribe_simple_earn_usdt(earn["product_id"], float(idle))
+                subscribe = (client.subscribe_simple_earn_usdt if quote == "USDT" and ledger is None
+                             else client.subscribe_simple_earn)
+                response = subscribe(earn["product_id"], float(idle))
                 if response.get("success") is False:
                     raise RuntimeError("API 未确认申购")
             except Exception as exc:
@@ -258,7 +353,7 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
     )
     if alert or rows or force_notify or bar_ms % DAY_MS == 0:
         when = datetime.fromtimestamp(bar_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        body = [f"**4H K 线**：{when} 开盘 | **权益**：{equity:.2f} USDT"]
+        body = [f"**4H K 线**：{when} 开盘 | **权益**：{equity:.2f} {quote}"]
         if rows:
             body.append("\n".join(
                 f"- {r.get('symbol', '')} {r.get('side', '')} `{r['status']}` {r.get('reason', '')} "
@@ -271,23 +366,35 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
         if _notify(settings, title, "\n---\n".join(body), "orange" if alert or blocked else None) and alert:
             state.update(last_skim_alert_hwm=skim["hwm_usd"], last_skim_alert_bar_ms=bar_ms)
             atomic_write_json(state_path, state)
-    return {"status": "COMPLETED", "bar_open_ms": bar_ms, "total_equity": float(equity), "actions": rows}
+    result = {"status": "COMPLETED", "bar_open_ms": bar_ms, "total_equity": float(equity), "actions": rows}
+    if skim_preview is not None:
+        result["skim_preview_usd"] = skim_preview
+    return result
 
 
 def show_status(client, settings: Settings, state_path: Path = STATE_FILE):
+    ledger = _shared_ledger(settings.shared_ledger_path)
+    quote = settings.quote_asset
     state = read_json_safe(state_path)
     bars = _bars(client, settings)
     balances = client.get_account_balances()
     filters = client.get_exchange_filters(list(bars))
     earn = _earn(client, settings)
-    equity = account_equity(balances, {sym: bar.close for sym, bar in bars.items()}, settings.quote_asset,
-                            earn.get("position_usdt", 0))
-    skim = evaluate_profit_skim(equity, state, settings)
-    free = balance(balances, settings.quote_asset)
-    print(f"权益 {equity:.2f} USDT | 现货可用 {free:.2f} USDT | Earn {earn.get('position_usdt', 0):.2f} USDT")
+    equity = _equity(balances, {sym: bar.close for sym, bar in bars.items()}, quote, earn, ledger)
+    if ledger is None:
+        skim = evaluate_profit_skim(equity, state, settings)
+        hwm, threshold = skim["hwm_usd"], skim["trigger_equity_usd"]
+        free = balance(balances, quote)
+        print(f"权益 {equity:.2f} {quote} | 现货可用 {free:.2f} {quote} | Earn {earn.get('position_usdt', 0):.2f} {quote}")
+    else:
+        hwm = decimal(ledger["skim_hwm_usd"])
+        threshold = hwm * (1 + decimal(ledger["skim_trigger_pct"]))
+        pool = _quote_pool(balances, quote, earn)
+        print(f"主账户共享池模式 | 卫星账本现金 {ledger['satellite_cash_usd']:.2f} / "
+              f"主账户真实 {quote} 池 {pool:.2f} | 卫星权益 {equity:.2f} {quote}")
     if settings.enable_simple_earn and not earn["supported"]:
         print(f"Simple Earn 不可用：{earn.get('reason', '')}")
-    btc = bars["BTCUSDT"]
+    btc = btc_bar(bars)
     gate = "开启" if btc_regime_open(bars) else "关闭"
     print(f"BTC 40日门控：{gate}（BTC 收盘 {btc.close:g} vs MA{BTC_REGIME_MA_WINDOW} {btc.ma240:g}）")
     peaks = state.get("peak_close", state.get("dry_run_peak_close", {}))
@@ -302,14 +409,18 @@ def show_status(client, settings: Settings, state_path: Path = STATE_FILE):
               f"当前/目标占比 {current:.2%}/{raw_target_weight(bar):.2%} | "
               f"三速趋势 {round(3 * bar.trend_speed)}/3 | 20 日年化波动率 {bar.vol20d:.2%} | "
               f"涨至突破线 {entry / bar.close - 1:+.2%} | 跌至止损线 {1 - stop / bar.close:+.2%}")
-    threshold = skim["trigger_equity_usd"]
-    progress = f"{float(equity) / threshold:.2%}" if threshold > 0 else "—"
-    print(f"抽水高水位 {skim['hwm_usd']:.2f} USDT | 触发权益 {threshold:.2f} USDT | 当前进度 {progress}")
+    progress = f"{equity / decimal(threshold):.2%}" if threshold > 0 else "—"
+    label = "自动抽水" if ledger is not None else "抽水"
+    print(f"{label}高水位 {hwm:.2f} {quote} | 触发权益 {threshold:.2f} {quote} | 当前进度 {progress}")
 
 
 def ack_skim(client, settings: Settings, amount_usd, state_path: Path = STATE_FILE,
-             skim_audit_path: Path = SKIM_AUDIT_FILE, lock_path: Path = LOCK_FILE):
-    with acquire_account_lock(lock_path, owner_label="crypto_4h_ack_skim"):
+             skim_audit_path: Path = SKIM_AUDIT_FILE, lock_path: Path | None = None):
+    with acquire_account_lock(settings.effective_lock_path if lock_path is None else lock_path,
+                              owner_label="crypto_4h_ack_skim"):
+        if settings.shared_ledger_path is not None:
+            raise ValueError("主账户共享池使用自动抽水，不支持 ack-skim")
+        quote = settings.quote_asset
         state = read_json_safe(state_path)
         balances = client.get_account_balances()
         prices = {sym: client.get_book_ticker(sym)["mid"] for sym in settings.symbols}
@@ -322,9 +433,50 @@ def ack_skim(client, settings: Settings, amount_usd, state_path: Path = STATE_FI
         state.pop("last_skim_alert_bar_ms", None)
         append_csv_row(skim_audit_path, SKIM_HEADERS, row)
         atomic_write_json(state_path, state)
-        body = (f"已确认手动划转 **{row['actual_amount_usd']:.2f} USDT**。"
-                f"\n当前权益 {equity:.2f} USDT；新高水位 **{row['skim_hwm_usd']:.2f} USDT**。"
-                f"\n累计抽水 {row['skim_total_usd']:.2f} USDT（{row['skim_count']} 次）。")
+        body = (f"已确认手动划转 **{row['actual_amount_usd']:.2f} {quote}**。"
+                f"\n当前权益 {equity:.2f} {quote}；新高水位 **{row['skim_hwm_usd']:.2f} {quote}**。"
+                f"\n累计抽水 {row['skim_total_usd']:.2f} {quote}（{row['skim_count']} 次）。")
         print(body.replace("**", ""))
         _notify(settings, "4H 卫星 · 抽水确认", body, "orange")
         return row
+
+
+def init_ledger_cmd(client, settings: Settings, total_equity, allocation=0.20, lock_path: Path | None = None):
+    path = settings.shared_ledger_path
+    if path is None:
+        raise ValueError("init-ledger 需要配置 SHARED_LEDGER_FILE")
+    with acquire_account_lock(settings.effective_lock_path if lock_path is None else lock_path):
+        if read_shared_ledger(path) is not None:
+            raise FileExistsError(f"共享账本已初始化，拒绝覆盖: {path}")
+        balances = client.get_account_balances()
+        prices = {sym: client.get_book_ticker(sym)["mid"] for sym in settings.symbols}
+        holdings = holdings_equity(balances, prices)
+        ledger = init_shared_ledger(path, total_equity, holdings, allocation,
+                                    settings.skim_trigger_pct, settings.skim_fraction)
+        sat = decimal(ledger["satellite_allocation_pct"])
+        total = decimal(total_equity)
+        body = (f"初始目标分账：美股 {1 - sat:.0%} / 币圈 {sat:.0%}"
+                f"（{total * (1 - sat):.2f} / {total * sat:.2f} USD）。\n"
+                f"现有币圈持仓 {holdings:.2f} USD；卫星账本现金 {ledger['satellite_cash_usd']:.2f} USD；"
+                f"初始抽水高水位 {ledger['skim_hwm_usd']:.2f} USD。")
+        print(body)
+        _notify(settings, "4H 卫星 · 共享账本初始化", body)
+        return ledger
+
+
+def record_deposit_cmd(settings: Settings, amount_usd, lock_path: Path | None = None):
+    path = settings.shared_ledger_path
+    if path is None:
+        raise ValueError("record-deposit 需要配置 SHARED_LEDGER_FILE")
+    with acquire_account_lock(settings.effective_lock_path if lock_path is None else lock_path):
+        ledger = _shared_ledger(path)
+        deposit = record_shared_deposit(path, amount_usd)
+        sat = decimal(ledger["satellite_allocation_pct"])
+        us_pct, sat_pct = format_decimal((1 - sat) * 100), format_decimal(sat * 100)
+        body = (f"新充值按 {us_pct}/{sat_pct} 分配："
+                f"美股 +{us_pct}%（{deposit['us_added_usd']:.2f} USD） / "
+                f"币圈 +{sat_pct}%（{deposit['sat_added_usd']:.2f} USD），"
+                f"高水位同步抬升至 {deposit['skim_hwm_usd']:.2f} USD。")
+        print(body)
+        _notify(settings, "4H 卫星 · 新充值分账", body)
+        return deposit

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent
 LOGS_DIR: Path = PROJECT_ROOT / "logs"
@@ -15,14 +15,11 @@ EXECUTION_AUDIT_FILE: Path = LOGS_DIR / "execution_audit.csv"
 SKIM_AUDIT_FILE: Path = LOGS_DIR / "skim_audit.csv"
 
 # 冻结策略参数（与 Satellite Arena 2022–2026 终审回测严格一致）
-SYMBOLS: Tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT")
-ASSET_BY_SYMBOL: Dict[str, str] = {
-    "BTCUSDT": "BTC",
-    "ETHUSDT": "ETH",
-    "SOLUSDT": "SOL",
-    "BNBUSDT": "BNB",
-}
-QUOTE_ASSET: str = "USDT"
+BASE_ASSETS = ("BTC", "ETH", "SOL", "BNB")
+QUOTE_ASSET = "USDT"
+QUOTE_ASSETS = ("USDT", "USDC")
+SYMBOLS = tuple(base + QUOTE_ASSET for base in BASE_ASSETS)
+ASSET_BY_SYMBOL = {base + quote: base for quote in QUOTE_ASSETS for base in BASE_ASSETS}
 INTERVAL: str = "4h"
 BAR_MS: int = 4 * 3600 * 1000
 MA_FAST_WINDOW: int = 60
@@ -88,7 +85,7 @@ class Settings:
     webhook_mentions: Tuple[str, ...] = field(default_factory=tuple)
     webhook_mention_level: str = "all"
 
-    symbols: Tuple[str, ...] = SYMBOLS
+    symbols: Tuple[str, ...] = ()
     quote_asset: str = QUOTE_ASSET
     max_order_usd: float = 150.0
     max_total_order_usd: float = 500.0
@@ -103,6 +100,22 @@ class Settings:
     enable_simple_earn: bool = False
     earn_min_subscribe_usd: float = 10.0
     earn_min_keep_spot_usd: float = 5.0
+    shared_ledger_file: str = ""
+    shared_lock_file: str = ""
+
+    def __post_init__(self):
+        if self.quote_asset not in QUOTE_ASSETS:
+            raise ValueError("QUOTE_ASSET 必须为 USDT 或 USDC")
+        if not self.symbols:
+            object.__setattr__(self, "symbols", tuple(base + self.quote_asset for base in BASE_ASSETS))
+
+    @property
+    def shared_ledger_path(self) -> Optional[Path]:
+        return (PROJECT_ROOT / self.shared_ledger_file).resolve() if self.shared_ledger_file else None
+
+    @property
+    def effective_lock_path(self) -> Path:
+        return (PROJECT_ROOT / self.shared_lock_file).resolve() if self.shared_lock_file else LOCK_FILE
 
     @property
     def proxies(self) -> Optional[Dict[str, str]]:
@@ -136,4 +149,7 @@ def load_settings(env_path: Optional[Path] = None) -> Settings:
         enable_simple_earn=_as_bool(_get_env("ENABLE_SIMPLE_EARN", fenv, ""), False),
         earn_min_subscribe_usd=_as_float(_get_env("EARN_MIN_SUBSCRIBE_USD", fenv, ""), 10.0),
         earn_min_keep_spot_usd=_as_float(_get_env("EARN_MIN_KEEP_SPOT_USD", fenv, ""), 5.0),
+        quote_asset=_get_env("QUOTE_ASSET", fenv, QUOTE_ASSET).strip().upper(),
+        shared_ledger_file=_get_env("SHARED_LEDGER_FILE", fenv).strip(),
+        shared_lock_file=_get_env("SHARED_LOCK_FILE", fenv).strip(),
     )

@@ -225,3 +225,7 @@ tail -n 30 logs/earn_audit.csv
 
 - 运行态文件（`.env`、`state.json`、`earn_state.json`、`pending_plan.json`、`logs/`）均已纳入 `.gitignore`，在共享服务器部署时建议将项目目录权限设为 `700`、`.env` 设为 `600`。
 - 本项目仅供个人量化研究与自动化执行工具参考，不构成任何投资建议。实盘前请充分理解美股与加密平台规则、点差/滑点及稳定币脱锚风险，先经充分的 `--dry-run` 演练与小资金验证。
+
+## 与 Crypto 4H 卫星共享 USDC 池（方案 4，可选）
+
+美股和 [Crypto 4H 卫星](crypto-4h-satellite/README.md#主账户共享-usdc-池方案-4) 可在同一个币安主账户使用 USDC 与 USDC001 活期池。两边配置同一个 `shared_cash_ledger.json`，卫星的 `SHARED_LOCK_FILE` 指向本项目的 `.live_bot.lock`。初始分账和已到账新充值默认按美股 80% / 卫星 20%；美股扣除卫星预留现金后使用余款，卫星盈利抽水通过降低预留现金自动释放给美股，无需链上交易或账户划转。未启用共享账本时，原有独立子账户 USDT 模式不变。

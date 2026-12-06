@@ -1,6 +1,6 @@
 # Crypto 4H Satellite v2.0 — Strategy and Interface Contract
 
-Run from `~/crypto-4h-satellite` or `~/etf-trend-system/crypto-4h-satellite` on the server. The strategy trades four Binance spot pairs (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`), long only and without leverage.
+Run from `~/crypto-4h-satellite` or `~/etf-trend-system/crypto-4h-satellite` on the server. The strategy trades BTC, ETH, SOL and BNB on Binance spot, long only and without leverage. The default quote is USDT (standalone subaccount); `QUOTE_ASSET=USDC` selects the corresponding USDC pairs. Section 4 defines the optional shared-account overrides to the standalone rules below.
 
 ## 1. Frozen Strategy Rules — Route 1
 
@@ -58,13 +58,32 @@ class BinanceSpotClient:
         self, symbol: str, side: str, quantity: Decimal, price: Decimal, client_order_id: str
     ) -> dict:
         # Sends POST /api/v3/order with type=LIMIT, timeInForce=IOC, newClientOrderId=client_order_id
-    def probe_simple_earn_usdt(self) -> dict:
+    def get_order_fills(self, symbol: str, order_id: int) -> list[dict]: ...
+    def probe_simple_earn(self, asset: str = "USDT") -> dict:
         # Pure read-only probe: {"supported": bool, "product_id": str | None, "apr": float, "position_usdt": float, "reason": str}
-    def subscribe_simple_earn_usdt(self, product_id: str, amount: float) -> dict: ...
-    def redeem_simple_earn_usdt(self, product_id: str, amount: float) -> dict: ...
+        # position_usdt is the compatibility key, in units of the requested asset.
+    def subscribe_simple_earn(self, product_id: str, amount: float) -> dict: ...
+    def redeem_simple_earn(self, product_id: str, amount: float) -> dict: ...
+    # The three legacy *_usdt method names remain supported.
 ```
 Also export pure helper functions in `exchange/binance_spot.py`:
 - `floor_to_step(value: Decimal, step: Decimal) -> Decimal`
 - `round_price_to_tick(price: Decimal, tick: Decimal, side: str) -> Decimal`
 - `format_decimal(d: Decimal) -> str`
 - `build_client_order_id(bar_open_ms: int, symbol: str, side: str) -> str`
+
+## 4. Shared Master USDC Pool — Plan 4
+
+The standalone mode uses a separate account and manual skim. Set `SHARED_LEDGER_FILE` to enable shared mode: both strategies use the same Binance master account, version 1 cash ledger, and account lock. Use USDC spot and `USDC001` (5.09% reference APR, not guaranteed). With colocated deployments, set in the satellite `.env`:
+
+```dotenv
+QUOTE_ASSET=USDC
+ENABLE_SIMPLE_EARN=true
+SHARED_LEDGER_FILE=../shared_cash_ledger.json
+SHARED_LOCK_FILE=../.live_bot.lock
+```
+
+- **Cash separation:** The satellite's equity is the four spot holdings marked at closed-bar prices plus the lesser of reserved satellite cash and real quote holdings (free and locked spot plus Earn). The buy budget is capped by the lesser of reserved cash and spendable spot plus redeemable Earn, before existing reserve and order caps. Redeem only the buy shortfall. Live runs can resubscribe excess free spot after keeping `EARN_MIN_KEEP_SPOT_USD`; this changes cash location, not ownership. Missing or invalid ledgers abort runs before contacting Binance.
+- **Settlement:** Only live terminal fills with positive cumulative quote value update the ledger. Add quote-denominated commission to buy cost and subtract it from sell proceeds; sells increase the budget available for that cycle. Order recovery uses the same client ID, including on the next bar, and retrieves Binance trade details if the order lacks fills. The version 1 ledger deduplicates the last 500 applied client IDs.
+- **Automatic one-way skim:** At the configured threshold (default +30% above high-water mark), release the configured share of the excess (default 50%), capped by satellite ledger cash, with a minimum release of USD 5. The new high-water mark is post-skim equity. Live skims record an audit row and send an orange Feishu card; a dry run previews but never modifies the ledger. No account transfer or `ack-skim` is required.
+- **Operations:** `live_bot.py --mode init-ledger --total-equity <USD> [--allocation 0.20]` initializes the 80/20 split under the shared lock, net of existing crypto holdings. `live_bot.py --mode record-deposit --amount <USD>` records an already credited deposit once, using the same split and raising the high-water mark by the satellite share. `--mode status` shows reserved versus real pool cash, satellite equity, the BTC gate, all four symbols' indicators and the skim threshold.

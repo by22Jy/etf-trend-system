@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import pandas as pd
 
 from binance_client import BinanceAPIError, BinanceStocksClient, align_quantity_to_step, decimal_to_plain_str, format_limit_price
+from common.shared_ledger import get_satellite_reserved_cash
 from common.store import ET_TZ, LOCAL_TZ
 from common.wallet import get_other_whitelist_cash as _get_other_whitelist_cash, get_trading_usdc as _get_trading_usdc
 from settings import BUY_FEE_RESERVE_RATIO, DUST_POSITION_USD, EXEC_SPREAD_BLOCK_PCT, LIMIT_BUY_SLIPPAGE, LIMIT_SELL_SLIPPAGE, MAX_SELL_CHUNKS, REBALANCE_DRIFT_THRESHOLD, RuntimeSettings, get_pool_names, get_pool_symbols
@@ -437,9 +438,29 @@ def run_execute_mode(
     earn_usdc = Decimal("0")
     other_whitelist_cash_usd = Decimal("0")  # 非 USDC 活期 + 全白名单现货/资金钱包（与 signal 总权益口径 100% 统一！）
     earn_product_id = "USDC001"
+    shared_ledger_path = None if use_mock else settings.shared_ledger_path
+    sat_reserved_cash = Decimal("0")
     live_holdings: Dict[str, Decimal] = {
         s: Decimal(str(state["positions"][s].get("shares") or "0")) for s in symbols
     }
+
+    def _sync_satellite_reserved_cash() -> bool:
+        nonlocal sat_reserved_cash
+        if shared_ledger_path is None:
+            return True
+        try:
+            sat_reserved_cash = get_satellite_reserved_cash(shared_ledger_path)
+        except (OSError, ValueError) as exc:
+            msg = f"卫星预留现金同步失败，已中止执行: {exc}"
+            print(f"{RED}🛑 {msg}{RESET}")
+            audit(run_id, mode_tag, "SHARED_LEDGER_SYNC_FAILED", "ABORT", msg)
+            if is_live:
+                context.send_webhook(
+                    settings.webhook_url, "🛑 美股实盘共享账本告警", msg, settings.proxies,
+                    template="red", mentions=settings.webhook_mentions, mention_level=settings.webhook_mention_level,
+                )
+            return False
+        return True
 
     if use_mock:
         print(f"\n{YELLOW}⚠️ [离线模拟模式] 使用本地缓存构造模拟盘口（点差 0.05%）进行 --dry-run 演练。{RESET}")
@@ -527,6 +548,8 @@ def run_execute_mode(
         earn_product_id = str(earn_pos.get("product_id") or "USDC001")
         # 统一总权益口径：计入全部白名单其他钱包与非 USDC 活期（与 signal 完全对齐，零重复计数）
         other_whitelist_cash_usd = _get_other_whitelist_cash(client, settings)
+        if not _sync_satellite_reserved_cash():
+            return
         # 单次全量持仓重建（避免在循环中重复拉取 4 遍触发限频）
         reconstructed_once = client.reconstruct_equity_holdings(target_symbols=symbols)
         live_holdings = {s: reconstructed_once.get(s, Decimal("0")) for s in symbols}
@@ -559,7 +582,7 @@ def run_execute_mode(
         ]
     )
 
-    def _sync_live_account_once() -> None:
+    def _sync_live_account_once() -> bool:
         nonlocal free_usdc, total_usdc, earn_usdc, other_whitelist_cash_usd, live_holdings
         if is_live and client is not None:
             b = _get_trading_usdc(client, settings)
@@ -568,8 +591,11 @@ def run_execute_mode(
             ep = client.get_simple_earn_usdc_position()
             earn_usdc = Decimal(str(ep.get("total_amount") or "0"))
             other_whitelist_cash_usd = _get_other_whitelist_cash(client, settings)
+            if not _sync_satellite_reserved_cash():
+                return False
             rec_map = client.reconstruct_equity_holdings(target_symbols=symbols)
             live_holdings = {s: rec_map.get(s, Decimal("0")) for s in symbols}
+        return True
 
     def _fetch_quote(sym: str) -> Tuple[Decimal, Decimal, float]:
         ref_c = ref_closes.get(sym, 100.0)
@@ -612,7 +638,8 @@ def run_execute_mode(
                 px = ref_closes.get(s, 0.0)
             prices[s] = px
             pos_vals[s] = float(q) * px
-        eff_cash = max(float(total_usdc), sold_proceeds_floor) + float(earn_usdc) + float(other_whitelist_cash_usd)
+        raw_eff_cash = max(float(total_usdc), sold_proceeds_floor) + float(earn_usdc) + float(other_whitelist_cash_usd)
+        eff_cash = raw_eff_cash if shared_ledger_path is None else max(0.0, raw_eff_cash - float(sat_reserved_cash))
         return eff_cash + sum(pos_vals.values()), pos_vals, prices
 
     def _run_sell_task(
@@ -849,7 +876,8 @@ def run_execute_mode(
             if not ok:
                 all_intents_completed = False
 
-        _sync_live_account_once()
+        if not _sync_live_account_once():
+            return
         if is_live:
             print(f"  🔄 清仓后重同步 CARD: free=${free_usdc:,.2f}, total=${total_usdc:,.2f}")
 
@@ -904,7 +932,8 @@ def run_execute_mode(
                 if not ok:
                     all_intents_completed = False
 
-            _sync_live_account_once()
+            if not _sync_live_account_once():
+                return
             sold_cash_floor = pre_sell_total_usdc + cum_realized_sell_usd * 0.998
             live_equity, live_pos_vals, live_px_map = _compute_live_total_equity(sold_proceeds_floor=sold_cash_floor)
 
@@ -977,9 +1006,16 @@ def run_execute_mode(
                     }
                 )
 
+    def _us_liquid_usdc() -> Decimal:
+        us_spendable_pool = max(Decimal("0"), total_usdc + earn_usdc + other_whitelist_cash_usd - sat_reserved_cash)
+        reserved_in_usdc = max(Decimal("0"), sat_reserved_cash - other_whitelist_cash_usd)
+        return min(us_spendable_pool, max(Decimal("0"), free_usdc + earn_usdc - reserved_in_usdc))
+
     if buy_tasks:
+        liquid_usdc = free_usdc + earn_usdc if shared_ledger_path is None else _us_liquid_usdc()
+        us_free_usdc = min(free_usdc, liquid_usdc)
         print(
-            f"\n{BOLD}【阶段三：执行买入指令（共 {len(buy_tasks)} 笔，实时总权益=${live_equity:,.2f}，可用 free=${free_usdc:,.2f}）】{RESET}"
+            f"\n{BOLD}【阶段三：执行买入指令（共 {len(buy_tasks)} 笔，实时总权益=${live_equity:,.2f}，可用 free=${us_free_usdc:,.2f}）】{RESET}"
         )
         # 累计本计划全部历史重试中已成交的买入总额（使用持久化的 cum_notional_usd，绝不因多次重试覆盖漏算！）
         already_bought_usd = sum(
@@ -997,9 +1033,9 @@ def run_execute_mode(
         if other_whitelist_cash_usd >= Decimal("10") and total_desired_buy > 1e-6:
             max_headroom_chk = max(0.0, settings.max_total_order_usd - already_bought_usd)
             need_chk = min(total_desired_buy, max_headroom_chk) / max(1e-6, (1.0 - BUY_FEE_RESERVE_RATIO))
-            if float(free_usdc + earn_usdc) < need_chk - 1.0:
+            if float(liquid_usdc) < need_chk - 1.0:
                 warn_prep = (
-                    f"⚠️ CARD+活期USDC (${float(free_usdc + earn_usdc):,.2f}) 低于买入需求 ${need_chk:,.2f}，"
+                    f"⚠️ CARD+活期USDC (${float(liquid_usdc):,.2f}) 低于买入需求 ${need_chk:,.2f}，"
                     f"另有 ${float(other_whitelist_cash_usd):,.2f} 位于其他白名单稳定币，请确认 binance-us-etf-prepare-cash 定时任务已执行！"
                 )
                 print(f"  {YELLOW}{warn_prep}{RESET}")
@@ -1009,9 +1045,11 @@ def run_execute_mode(
         if settings.auto_earn_idle_usdc and earn_usdc > Decimal("0") and total_desired_buy > 1e-6:
             max_headroom = max(0.0, settings.max_total_order_usd - already_bought_usd)
             target_cash_need = min(total_desired_buy, max_headroom) / max(1e-6, (1.0 - BUY_FEE_RESERVE_RATIO))
-            if float(free_usdc) < target_cash_need:
-                raw_shortfall = target_cash_need - float(free_usdc) + 1.0  # 多留 $1 防小数舍入差
+            if float(us_free_usdc) < target_cash_need:
+                raw_shortfall = target_cash_need - float(us_free_usdc) + 1.0  # 多留 $1 防小数舍入差
                 shortfall = min(earn_usdc, Decimal(str(round(raw_shortfall, 2))))
+                if shared_ledger_path is not None:
+                    shortfall = min(shortfall, liquid_usdc - us_free_usdc).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
                 if shortfall >= Decimal("0.01"):
                     if not is_live:
                         print(f"  [DRY-RUN 拟活期赎回] 将从 {earn_product_id} 秒级赎回 ${shortfall:,.2f} USDC -> CARD 资金钱包")
@@ -1022,7 +1060,9 @@ def run_execute_mode(
                     else:
                         assert client is not None
                         try:
-                            redeem_all_flag = shortfall >= earn_usdc - Decimal("0.05")
+                            redeem_all_flag = shortfall >= (
+                                earn_usdc - Decimal("0.05") if shared_ledger_path is None else earn_usdc
+                            )
                             pre_free = free_usdc
                             client.redeem_simple_earn_usdc(
                                 amount_usd=None if redeem_all_flag else shortfall,
@@ -1055,8 +1095,15 @@ def run_execute_mode(
                             print(f"  {RED}⚠️ {msg_r}{RESET}")
                             audit(run_id, mode_tag, "EARN_REDEEM_FAIL", "ERROR", msg_r, symbol="USDC", side="REDEEM")
                             audit_summary_lines.append(f"• ⚠️ **[活期赎回异常]** {msg_r}")
+                        if not _sync_satellite_reserved_cash():
+                            return
 
-        spendable_usd = float(free_usdc) * (1.0 - BUY_FEE_RESERVE_RATIO)
+        if shared_ledger_path is None:
+            us_free_usdc = free_usdc
+        else:
+            # 赎回只移动现金；若接口到账不同步，不能把同一笔钱重复计入可花资金。
+            us_free_usdc = min(free_usdc, liquid_usdc, _us_liquid_usdc())
+        spendable_usd = float(us_free_usdc) * (1.0 - BUY_FEE_RESERVE_RATIO)
         buy_scale = min(1.0, spendable_usd / total_desired_buy) if total_desired_buy > 1e-6 else 0.0
         actual_planned_buy = total_desired_buy * buy_scale
 

@@ -39,19 +39,25 @@ def balance(balances: dict, asset: str, field: str = "free") -> Decimal:
     return decimal(balances.get(asset, {}).get(field, 0))
 
 
+def holdings_equity(balances: dict, prices: dict) -> Decimal:
+    return sum((balance(balances, ASSET_BY_SYMBOL[symbol], "total") * decimal(price)
+                for symbol, price in prices.items()), ZERO)
+
+
 def account_equity(balances: dict, prices: dict, quote_asset: str, earn_usdt=0) -> Decimal:
-    return balance(balances, quote_asset, "total") + decimal(earn_usdt) + sum(
-        balance(balances, ASSET_BY_SYMBOL[symbol], "total") * decimal(price)
-        for symbol, price in prices.items()
-    )
+    return balance(balances, quote_asset, "total") + decimal(earn_usdt) + holdings_equity(balances, prices)
 
 
 def raw_target_weight(bar: BarSnapshot) -> float:
     return min(MAX_SYMBOL_WEIGHT, VOL_TARGET_ANNUAL / max(bar.vol20d, 1e-12)) * bar.trend_speed
 
 
+def btc_bar(bars: dict[str, BarSnapshot]) -> BarSnapshot:
+    return next(bar for symbol, bar in bars.items() if ASSET_BY_SYMBOL[symbol] == "BTC")
+
+
 def btc_regime_open(bars: dict[str, BarSnapshot]) -> bool:
-    btc = bars["BTCUSDT"]
+    btc = btc_bar(bars)
     return btc.close > btc.ma240
 
 
@@ -64,7 +70,7 @@ def evaluate_signals(bars: dict[str, BarSnapshot], balances: dict, filters: dict
         target_w = decimal(raw_target_weight(bar))
         if not held(bar, balances, filters):
             if (bar.close > bar.hh42 and bar.close > bar.ma120 and bar.trend_speed > 0
-                    and (symbol == "BTCUSDT" or btc_bull)):
+                    and (ASSET_BY_SYMBOL[symbol] == "BTC" or btc_bull)):
                 candidates.append(Buy(symbol, total_equity * target_w, ENTRY_REASON))
             continue
 
@@ -122,8 +128,9 @@ def evaluate_profit_skim(total_equity, state: dict, settings: Settings) -> dict:
     amount = (equity - hwm) * decimal(settings.skim_fraction) if trigger else ZERO
     message = ""
     if trigger:
-        message = (f"**单向利润抽水：建议划转 {amount:.2f} USDT**\n"
-                   f"子账户权益 {equity:.2f} USDT，高水位 {hwm:.2f} USDT。"
+        quote = settings.quote_asset
+        message = (f"**单向利润抽水：建议划转 {amount:.2f} {quote}**\n"
+                   f"子账户权益 {equity:.2f} {quote}，高水位 {hwm:.2f} {quote}。"
                    "请在 Binance 界面手动划转至主账户用于美股 ETF；机器人不会划转或补仓。\n"
                    f"确认划转后执行 `python live_bot.py --mode ack-skim --amount {amount:.2f}`"
                    "（若实际划转不同，请填实际金额）。")

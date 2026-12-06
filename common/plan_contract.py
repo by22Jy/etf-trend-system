@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-import pandas as pd
-
+from common.shared_ledger import get_satellite_reserved_cash
 from settings import (
     PENDING_PLAN_FILE,
     REBALANCE_DRIFT_THRESHOLD,
@@ -27,6 +26,8 @@ def validate_plan_freshness(
     """校验 pending_plan.json 是否可用于实盘执行/备钱（非降级、实盘有效、未过期）。"""
     if plan.get("degraded") or not plan.get("signal_valid_for_live", False):
         return False, f"计划 {plan.get('plan_id')} 为降级/非实盘有效计划，拒绝盲目操作"
+    import pandas as pd  # 共享账本无需导入行情依赖。
+
     sig_dt = pd.Timestamp(str(plan["signal_date"])).date()
     age_days = (now_et.date() - sig_dt).days
     if age_days > max_age_days or age_days < 0:
@@ -69,7 +70,17 @@ def compute_required_usdc_from_plan(
 
     plan_exec = (bot_state.get("plan_executions") or {}).get(plan_id) or {}
     val_snap = plan.get("valuation_snapshot") or {}
-    est_equity = float(val_snap.get("total_equity_usd") or snap["total_idle"])
+    ledger_path = settings.shared_ledger_path
+    reserved_cash = val_snap.get("satellite_reserved_cash_usd")
+    if ledger_path is not None:
+        reserved_cash = get_satellite_reserved_cash(ledger_path)
+    idle_usd = snap["total_idle"]
+    if reserved_cash is None:
+        est_equity = float(val_snap.get("total_equity_usd") or idle_usd)
+    else:
+        idle_usd = max(Decimal("0"), Decimal(str(idle_usd)) - Decimal(str(reserved_cash)))
+        # 计划权益已扣卫星预留；0 是有效值，不得回退到主账户总现金。
+        est_equity = float(val_snap.get("total_equity_usd", idle_usd))
 
     # 1. 累加尚未 DONE 的显式 BUY 意图（扣除已有成交额）
     need = 0.0
@@ -98,7 +109,7 @@ def compute_required_usdc_from_plan(
                 f"首周五备钱重建美股持仓失败，拒绝静默忽略月度动态加仓 (REBALANCE_ADD) 需求: {exc}"
             ) from exc
         stock_vals = {s: float(held_stocks.get(s, Decimal("0"))) * ref_closes.get(s, 0.0) for s in US_LIVE_POOL}
-        tot_eq = snap["total_idle"] + sum(stock_vals.values())
+        tot_eq = float(idle_usd) + sum(stock_vals.values())
         if tot_eq > 0:
             for s in desired_active:
                 if s in explicit_buy_syms or stock_vals.get(s, 0.0) < 5.0:
@@ -111,4 +122,8 @@ def compute_required_usdc_from_plan(
                         continue
                     need += (tw - cur_w) * tot_eq
 
-    return round(need * 1.015, 2), None  # 预留 1.5% 缓冲覆盖周一高开与手续费
+    buffered_need = round(need * 1.015, 2)  # 预留 1.5% 缓冲覆盖周一高开与手续费
+    if reserved_cash is not None:
+        spendable_cash = idle_usd.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        buffered_need = min(buffered_need, float(spendable_cash))
+    return buffered_need, None

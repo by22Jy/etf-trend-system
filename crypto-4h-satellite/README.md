@@ -1,6 +1,6 @@
 # Crypto 4H Satellite v2.0
 
-用币安独立子账户运行 400 USDT 卫星仓：只做现货多头，不加杠杆。v2.0 路线 1 用 BTC 40 日均线筛选山寨币的新开仓，再按每币的趋势和波动率控仓。先模拟 1–2 天，再开启自动实盘。
+只做币安现货多头，不加杠杆。默认用独立子账户运行 400 USDT 卫星仓，也可选择[主账户 USDC 共享池](#主账户共享-usdc-池方案-4)与美股策略联动。两种模式使用同一 v2.0 交易规则：用 BTC 40 日均线筛选山寨币的新开仓，再按每币的趋势和波动率控仓。先模拟 1–2 天，再开启自动实盘。
 
 | 项目 | 默认规则 |
 | --- | --- |
@@ -46,6 +46,35 @@
    ./deploy_setup.sh --enable-live
    ```
 
+## 主账户共享 USDC 池（方案 4）
+
+| | 独立子账户（默认） | 主账户共享池（可选） |
+| --- | --- | --- |
+| 结算与活期 | USDT；子账户支持时可启用活期 | USDC；共用 `USDC001` 活期（方案参考 APR 5.09%，实时利率以币安为准） |
+| 初始与新充值 | 单独给子账户拨款 | 默认美股 80% / 币圈 20%；现有四币市值从卫星初始目标中扣除 |
+| 现金与抽水 | 用子账户现金；收到提醒后手动划转 | 卫星只用账本预留的现金；盈利达到阈值时自动释放部分预留给美股，无需划转 |
+
+停用旧定时器，等现有订单处理完成，再换主账户凭证并配置卫星 `.env`：
+
+```dotenv
+QUOTE_ASSET=USDC
+ENABLE_SIMPLE_EARN=true
+SHARED_LEDGER_FILE=../shared_cash_ledger.json
+SHARED_LOCK_FILE=../.live_bot.lock
+```
+
+相对路径从卫星目录解析。美股的 `SHARED_LEDGER_FILE` 必须指向同一账本；共享锁必须指向美股执行器使用的同一个文件。先用 `probe_crypto.py` 核对交易对、权限与 `USDC001`，再初始化、检查状态并演练：
+
+```bash
+.venv/bin/python live_bot.py --mode init-ledger --total-equity 2130  # 用主账户总权益替换示例值
+.venv/bin/python live_bot.py --mode status
+.venv/bin/python live_bot.py --mode run --dry-run
+# 新充值到账后，只登记一次（示例为 500 USD）：
+.venv/bin/python live_bot.py --mode record-deposit --amount 500
+```
+
+`--allocation 0.20` 可显式指定初始化和后续充值采用的卫星占比。`init-ledger` 不覆盖已有账本；充值登记会同时增加卫星预留现金及高水位。账本缺失或损坏时不会下单；演练只预览抽水，不写账本。共享模式不使用 `ack-skim`，实盘自动抽水会写入 `logs/skim_audit.csv` 并发送橙色飞书卡片。
+
 ## 日常运维
 
 以下命令在实际部署的 `crypto-4h-satellite` 目录下运行。`status` 会显示 BTC 40 日门控、每币当前和目标权重、趋势分、波动率、距突破/止损线的百分比，以及抽水进度。目标权重是模型值，不代表本轮一定会下单。
@@ -60,7 +89,7 @@ sudo systemctl stop crypto-4h-satellite.timer             # 暂停后续触发�
 
 要恢复模拟，运行 `./deploy_setup.sh --install-cron`。只有本项目的 `.service` 和 `.timer` 会被安装；每次运行上限为 384 MiB 内存、半个 CPU 核。超过内存上限可能终止本服务，这不是整台服务器不会 OOM 的保证。
 
-**收到抽水提醒：** 在币安界面从卫星子账户手动划转 USDT 到美股主仓账户。确认到账后，按实际划转额运行下列命令（示例为 60 USDT），登记新高水位。命令不负责划转，流水记在 `logs/skim_audit.csv`。
+**独立子账户收到抽水提醒：** 在币安界面从卫星子账户手动划转 USDT 到美股主仓账户。确认到账后，按实际划转额运行下列命令（示例为 60 USDT），登记新高水位。命令不负责划转，流水记在 `logs/skim_audit.csv`。
 
 ```bash
 .venv/bin/python live_bot.py --mode ack-skim --amount 60
@@ -68,4 +97,4 @@ sudo systemctl stop crypto-4h-satellite.timer             # 暂停后续触发�
 
 ## 离线测试
 
-运行 `.venv/bin/python -m unittest discover -s tests -v`，不会连币安。真实行情对照需要在测试环境安装 `pandas`、`pyarrow`，并设置 `CRYPTO_4H_PARQUET_DIR` 指向含 `BTCUSDT.parquet` 和 `SOLUSDT.parquet` 的目录；缺少数据或测试依赖只会跳过这一项，实盘无需安装它们。
+运行 `.venv/bin/python -m unittest discover -s tests -v`，不会连币安。真实行情对照需要在测试环境安装 `pandas`、`pyarrow`，并设置 `CRYPTO_4H_PARQUET_DIR` 指向含 `BTCUSDT.parquet` 和 `SOLUSDT.parquet` 的目录；实盘无需这些依赖。单独部署卫星目录时，跨仓账本对照会跳过。

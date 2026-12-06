@@ -12,6 +12,7 @@ import pandas as pd
 from tabulate import tabulate
 
 from binance_client import decimal_to_plain_str
+from common.shared_ledger import get_satellite_reserved_cash
 from common.store import ET_TZ, LOCAL_TZ, atomic_write_json
 from common.wallet import get_other_whitelist_cash as _get_other_whitelist_cash, get_trading_usdc as _get_trading_usdc
 from market_data import load_us_etf_strict
@@ -92,6 +93,7 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str,
     account_sync_error: Optional[str] = None
     data_source_note = "本地模拟账本 (state.json，降级不可用于实盘)"
     cash_usd = float(state.get("sim_cash_usd", settings.sim_init_cash_usd))
+    sat_reserved: Optional[float] = None
     live_holdings: Dict[str, Decimal] = {
         s: Decimal(str(state["positions"][s].get("shares") or "0")) for s in symbols
     }
@@ -104,7 +106,11 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str,
             earn_usdc_val = float(earn_usdc_pos.get("total_amount") or 0.0)
             other_wl_val = float(_get_other_whitelist_cash(client, settings))
             detailed_pos = client.reconstruct_equity_positions_detailed(target_symbols=symbols)
-            cash_usd = float(bal["total"]) + earn_usdc_val + other_wl_val
+            raw_cash_usd = float(bal["total"]) + earn_usdc_val + other_wl_val
+            ledger_path = settings.shared_ledger_path
+            if ledger_path is not None:
+                sat_reserved = float(get_satellite_reserved_cash(ledger_path))
+            cash_usd = raw_cash_usd if sat_reserved is None else max(0.0, raw_cash_usd - sat_reserved)
             live_holdings = {s: (detailed_pos[s]["shares"] if s in detailed_pos else Decimal("0")) for s in symbols}
             account_sync_ok = True
             data_source_note = (
@@ -156,7 +162,8 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str,
         )
         return
 
-    print(f"\n  账户估值来源: {data_source_note}")
+    reserve_note = "" if sat_reserved is None else f" ｜ 卫星预留现金（satellite_reserved_cash_usd）`${sat_reserved:,.2f}`"
+    print(f"\n  账户估值来源: {data_source_note}{reserve_note}")
     print("  外部复权日线最新日期 -> " + " | ".join(f"{s}: {latest_dates[s].strftime('%Y-%m-%d')}" for s in symbols))
 
     ref_idx = us_data[symbols[0]].index
@@ -373,6 +380,8 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str,
         "ref_closes": {s: round(latest_closes[s], 4) for s in symbols},
         "intents": intents,
     }
+    if sat_reserved is not None:
+        plan["valuation_snapshot"]["satellite_reserved_cash_usd"] = sat_reserved
     atomic_write_json(context.pending_plan_file, plan)
 
     print("\n" + "-" * 98)
@@ -388,7 +397,7 @@ def run_signal_mode(settings: RuntimeSettings, force_refresh: bool, run_id: str,
     pos_pct = (total_pos_val / total_equity * 100.0) if total_equity > 0 else 0.0
     summary_lines = [
         f"**📅 信号基准日**：`{plan['signal_date']}`（计划 `{plan_id}`，目标执行周 `{expected_exec_week}`）",
-        f"**💰 账户快照**：总资产 **${total_equity:,.2f}** ｜ 持仓 ${total_pos_val:,.2f}（{pos_pct:.1f}%）｜ USDC **${cash_usd:,.2f}**",
+        f"**💰 账户快照**：总资产 **${total_equity:,.2f}** ｜ 持仓 ${total_pos_val:,.2f}（{pos_pct:.1f}%）｜ USDC **${cash_usd:,.2f}**{reserve_note}",
         f"**🔁 月度调仓**：{rebal_label}",
         f"**🔒 计划状态**：{'✅ 实盘校验就绪' if signal_valid_for_live else '⚠️ 仅观察（' + (skip_reason or account_sync_error or '未同步真实账户') + '）'}",
         "---",
