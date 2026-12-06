@@ -262,11 +262,16 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
                 spot_filters, settings, run_id, mode_tag, is_live=True,
             )
             to_prod = snap["products"][mv.to_asset]
+            parked_note = ""
             if received_qty >= Decimal(str(to_prod.get("min_purchase") or "0.01")):
                 client.subscribe_simple_earn_flexible(received_qty, product_id=to_prod["product_id"], source_account="SPOT")
                 time.sleep(SIMPLE_EARN_PACE_SEC)
+                parked_note = f"，已自动存入 {to_prod['product_id']}"
             tag = "✅" if full_ok else "⚠️(部分成交)"
-            summary_lines.append(f"• {tag} **[实盘搬运]** `${actual_swap_in:,.2f}` `{mv.from_asset} → {mv.to_asset}`（实得 `{received_qty}`）")
+            summary_lines.append(
+                f"• {tag} **[实盘搬运]** ${actual_swap_in:,.2f} {mv.from_asset} → {mv.to_asset}"
+                f"（实得 **{float(received_qty):,.2f} {mv.to_asset}**{parked_note}）"
+            )
     else:
         print(f"\n  {GREEN}✅ 当前各币种分配已接近最优，无需跨币换汇。{RESET}")
 
@@ -291,28 +296,32 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
             park_d = Decimal(str(to_park)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
             if not is_live:
                 print(f"  [DRY-RUN 拟存入] {src_name} ${park_d:,.2f} {a} -> {prod['product_id']}")
-                summary_lines.append(f"• 🟡 **[模拟存入]** `{src_name}` `${park_d:,.2f}` `{a}` → `{prod['product_id']}`")
+                summary_lines.append(f"• 🟡 **[模拟存入]** {src_name} ${park_d:,.2f} {a} → {prod['product_id']}")
             else:
                 client.subscribe_simple_earn_flexible(park_d, product_id=prod["product_id"], source_account=src_name)
                 time.sleep(SIMPLE_EARN_PACE_SEC)
                 print(f"  ✅ [实盘已存入] {src_name} ${park_d:,.2f} {a} -> {prod['product_id']}")
                 append_earn_audit(run_id, mode_tag, "EARN_SUBSCRIBE", "OK", f"{src_name}->{prod['product_id']}", from_asset=a, to_asset=prod["product_id"], amount_usd=f"{park_d:.2f}")
-                summary_lines.append(f"• 💰 **[实盘存入]** `{src_name}` `${park_d:,.2f}` `{a}` → `{prod['product_id']}`")
+                summary_lines.append(f"• 💰 **[实盘存入]** {src_name} ${park_d:,.2f} {a} → {prod['product_id']}")
 
     if not swept_any:
         print("  ℹ️  各钱包已无超过最小阈值的未存活期闲置余额。")
 
+    if is_live and (moves or swept_any):
+        snap = _load_live_snapshot(client, settings)
+    held_parts: List[str] = []
+    for a in wl:
+        amt = snap["held_earn"].get(a, 0.0)
+        if amt >= 0.01:
+            p = snap["products"].get(a) or {}
+            pid = str(p.get("product_id") or f"{a}001")
+            eff_apr = compute_weighted_earn_apr(p, amt)
+            held_parts.append(f"{pid}: **${amt:,.2f}** @ {eff_apr*100:.2f}%")
+    held_desc = "、".join(held_parts) if held_parts else "当前暂无活期持仓"
     if not moves and not swept_any:
-        held_parts: List[str] = []
-        for a in wl:
-            amt = snap["held_earn"].get(a, 0.0)
-            if amt >= 0.01:
-                p = snap["products"].get(a) or {}
-                pid = str(p.get("product_id") or f"{a}001")
-                eff_apr = compute_weighted_earn_apr(p, amt)
-                held_parts.append(f"{pid}: ${amt:,.2f} @ {eff_apr*100:.2f}%")
-        held_desc = "、".join(held_parts) if held_parts else "当前暂无活期持仓"
         summary_lines.append(f"• ✅ **当前配置已是最优**（{held_desc}），本次无操作")
+    else:
+        summary_lines.append(f"• 📈 **当前活期总持仓**：{held_desc}")
 
     send_webhook(
         settings.webhook_url,

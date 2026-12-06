@@ -91,7 +91,9 @@ def send_webhook(
 
         if is_feishu:
             elements = []
-            sections = safe_body.split("\n---\n")
+            # 飞书交互卡片 div/lark_md 不解析行内反引号 `...`，发送前清理以避免出现原始反引号
+            feishu_body = safe_body.replace("`", "")
+            sections = feishu_body.split("\n---\n")
             for idx, sec in enumerate(sections):
                 sec_clean = sec.strip()
                 if sec_clean:

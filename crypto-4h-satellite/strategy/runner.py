@@ -35,19 +35,19 @@ def _build_market_sections(bars, balances, filters, earn, equity, quote, bar_ms,
     when_utc = datetime.fromtimestamp(bar_ms / 1000, tz=timezone.utc).strftime("%m-%d %H:%M UTC")
     btc = btc_bar(bars)
     gate_open = btc_regime_open(bars)
-    gate_str = f"🟢 开启（BTC `{btc.close:,.2f}` > MA{BTC_REGIME_MA_WINDOW} `{btc.ma240:,.2f}`）" if gate_open else (
-        f"🔴 关闭（BTC `{btc.close:,.2f}` ≤ MA{BTC_REGIME_MA_WINDOW} `{btc.ma240:,.2f}`）"
+    gate_str = f"🟢 开启（BTC **{btc.close:,.2f}** > MA{BTC_REGIME_MA_WINDOW} {btc.ma240:,.2f}）" if gate_open else (
+        f"🔴 关闭（BTC **{btc.close:,.2f}** ≤ MA{BTC_REGIME_MA_WINDOW} {btc.ma240:,.2f}）"
     )
     if ledger is not None:
         pool = _quote_pool(balances, quote, earn)
         hwm = decimal(ledger["skim_hwm_usd"])
         threshold = hwm * (1 + decimal(ledger["skim_trigger_pct"]))
-        acct_line = (f"**💰 卫星权益**：**{equity:,.2f} {quote}** ｜ 账本现金 `{ledger['satellite_cash_usd']:,.2f}`"
-                     f" / 主池 `{pool:,.2f}` ｜ 抽水触发 `{threshold:,.2f}`")
+        acct_line = (f"**💰 卫星权益**：**{equity:,.2f} {quote}** ｜ 账本现金 {ledger['satellite_cash_usd']:,.2f}"
+                     f" / 主池 {pool:,.2f} ｜ 抽水触发 {threshold:,.2f}")
     else:
         skim_info = evaluate_profit_skim(equity, state, settings)
-        acct_line = (f"**💰 卫星权益**：**{equity:,.2f} {quote}** ｜ 活期 `{earn.get('position_usdt', 0):,.2f}`"
-                     f" ｜ 抽水触发 `{skim_info['trigger_equity_usd']:,.2f}`")
+        acct_line = (f"**💰 卫星权益**：**{equity:,.2f} {quote}** ｜ 活期 {earn.get('position_usdt', 0):,.2f}"
+                     f" ｜ 抽水触发 {skim_info['trigger_equity_usd']:,.2f}")
 
     header_sec = "\n".join([
         f"**🕒 4H K 线**：{when_bj} 收盘（{when_utc} 开盘）",
@@ -67,11 +67,11 @@ def _build_market_sections(bars, balances, filters, earn, equity, quote, bar_ms,
             if breakout and ASSET_BY_SYMBOL[sym] != "BTC" and not gate_open:
                 verdict = "🟡 门控拦截（等 BTC 站上 MA240）"
             elif breakout:
-                verdict = f"🟢 触发突破（目标 `{raw_target_weight(bar):.1%}`）"
+                verdict = f"🟢 触发突破（目标 **{raw_target_weight(bar):.1%}**）"
             else:
-                verdict = f"⚪ 观望（距突破 `{dist_entry:+.1%}`）"
+                verdict = f"⚪ 观望（距突破 **{dist_entry:+.1%}**）"
             coin_lines.append(
-                f"• **{sym}** 空仓 ｜ 现价 `{bar.close:,.2f}` ｜ 趋势 `{speed_n}/3` ｜ 波动 `{bar.vol20d:.1%}` ｜ {verdict}"
+                f"• **{sym}** 空仓 ｜ 现价 {bar.close:,.2f} ｜ 趋势 {speed_n}/3 ｜ 波动 {bar.vol20d:.1%} ｜ {verdict}"
             )
         else:
             cur_w = qty * decimal(bar.close) / equity if equity > ZERO else ZERO
@@ -79,8 +79,8 @@ def _build_market_sections(bars, balances, filters, earn, equity, quote, bar_ms,
             stop = max(bar.ll21, peak - ATR_STOP_MULT * bar.atr20, min(bar.ma60, bar.ma120, bar.ma240))
             dist_stop = stop / bar.close - 1
             coin_lines.append(
-                f"• **{sym}** 持仓 `{cur_w:.1%}`（目标 `{raw_target_weight(bar):.1%}`）｜ 现价 `{bar.close:,.2f}`"
-                f" ｜ 趋势 `{speed_n}/3` ｜ 距止损 `{dist_stop:+.1%}`"
+                f"• **{sym}** 持仓 **{cur_w:.1%}**（目标 {raw_target_weight(bar):.1%}）｜ 现价 {bar.close:,.2f}"
+                f" ｜ 趋势 {speed_n}/3 ｜ 距止损 **{dist_stop:+.1%}**"
             )
     return [header_sec, "\n".join(coin_lines)]
 
