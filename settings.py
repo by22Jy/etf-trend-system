@@ -102,7 +102,7 @@ class RuntimeSettings:
     earn_max_buy_depeg_pct: float = 0.0025     # 换入非 USDC 稳定币前：偏离 1.0 超 ±0.25% 拒买
     earn_max_sell_depeg_pct: float = 0.0030    # 换回 USDC 前：偏离 1.0 超 ±0.30% 拒割肉并告警
     earn_max_swap_spread_pct: float = 0.0015   # 现货稳定币对点差超 0.15% 拒换
-    earn_min_apr_advantage: float = 0.015      # 跨稳定币搬运最小年化利差门槛 (+1.5%)
+    earn_min_apr_advantage: float = 0.003      # 跨稳定币搬运最小年化利差门槛 (+0.3%)
     earn_min_move_usd: float = 100.0           # 跨稳定币单次搬运最小金额 ($100)
     earn_max_single_swap_usd: float = 2000.0   # 单笔稳定币互换硬熔断上限 ($2000)
     shared_ledger_file: str = ""
@@ -183,7 +183,7 @@ def load_runtime_settings() -> RuntimeSettings:
         earn_max_buy_depeg_pct=float(os.environ.get("EARN_MAX_BUY_DEPEG_PCT", "0.0025")),
         earn_max_sell_depeg_pct=float(os.environ.get("EARN_MAX_SELL_DEPEG_PCT", "0.0030")),
         earn_max_swap_spread_pct=float(os.environ.get("EARN_MAX_SWAP_SPREAD_PCT", "0.0015")),
-        earn_min_apr_advantage=float(os.environ.get("EARN_MIN_APR_ADVANTAGE", "0.015")),
+        earn_min_apr_advantage=float(os.environ.get("EARN_MIN_APR_ADVANTAGE", "0.003")),
         earn_min_move_usd=float(os.environ.get("EARN_MIN_MOVE_USD", "100")),
         earn_max_single_swap_usd=float(os.environ.get("EARN_MAX_SINGLE_SWAP_USD", "2000")),
         shared_ledger_file=os.environ.get("SHARED_LEDGER_FILE", "").strip(),
