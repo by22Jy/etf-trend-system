@@ -1,6 +1,6 @@
 """在账户锁内执行已收盘信号；实盘与演练各自防重。"""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_UP
 from pathlib import Path
 
@@ -22,10 +22,67 @@ from strategy.engine import (
 from strategy.indicators import compute_snapshot
 
 DAY_MS = 86_400_000
+BJ_TZ = timezone(timedelta(hours=8))
 EXECUTION_HEADERS = ("timestamp_utc", "bar_open_ms", "mode", "symbol", "side", "reason", "status",
                      "client_order_id", "price", "quantity", "executed_qty", "quote_qty", "detail")
 SKIM_HEADERS = ("timestamp_utc", "actual_amount_usd", "current_equity_usd", "previous_hwm_usd", *SKIM_STATE_FIELDS)
 FINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
+
+
+def _build_market_sections(bars, balances, filters, earn, equity, quote, bar_ms, state, peak_key, ledger, settings):
+    close_ms = next(iter(bars.values())).close_time
+    when_bj = datetime.fromtimestamp((close_ms + 1) / 1000, tz=BJ_TZ).strftime("%Y-%m-%d %H:%M 北京时间")
+    when_utc = datetime.fromtimestamp(bar_ms / 1000, tz=timezone.utc).strftime("%m-%d %H:%M UTC")
+    btc = btc_bar(bars)
+    gate_open = btc_regime_open(bars)
+    gate_str = f"🟢 开启（BTC `{btc.close:,.2f}` > MA{BTC_REGIME_MA_WINDOW} `{btc.ma240:,.2f}`）" if gate_open else (
+        f"🔴 关闭（BTC `{btc.close:,.2f}` ≤ MA{BTC_REGIME_MA_WINDOW} `{btc.ma240:,.2f}`）"
+    )
+    if ledger is not None:
+        pool = _quote_pool(balances, quote, earn)
+        hwm = decimal(ledger["skim_hwm_usd"])
+        threshold = hwm * (1 + decimal(ledger["skim_trigger_pct"]))
+        acct_line = (f"**💰 卫星权益**：**{equity:,.2f} {quote}** ｜ 账本现金 `{ledger['satellite_cash_usd']:,.2f}`"
+                     f" / 主池 `{pool:,.2f}` ｜ 抽水触发 `{threshold:,.2f}`")
+    else:
+        skim_info = evaluate_profit_skim(equity, state, settings)
+        acct_line = (f"**💰 卫星权益**：**{equity:,.2f} {quote}** ｜ 活期 `{earn.get('position_usdt', 0):,.2f}`"
+                     f" ｜ 抽水触发 `{skim_info['trigger_equity_usd']:,.2f}`")
+
+    header_sec = "\n".join([
+        f"**🕒 4H K 线**：{when_bj} 收盘（{when_utc} 开盘）",
+        acct_line,
+        f"**🛡️ BTC 40 日门控**：{gate_str}",
+    ])
+
+    peaks = state.get(peak_key, state.get("peak_close", {}))
+    coin_lines = ["**📊 四币实时判定（为什么买 / 没买）**："]
+    for sym, bar in bars.items():
+        qty = balance(balances, ASSET_BY_SYMBOL[sym], "total")
+        speed_n = round(3 * bar.trend_speed)
+        entry = max(bar.hh42, bar.ma120)
+        dist_entry = entry / bar.close - 1
+        if not held(bar, balances, filters):
+            breakout = bar.close > bar.hh42 and bar.close > bar.ma120 and bar.trend_speed > 0
+            if breakout and ASSET_BY_SYMBOL[sym] != "BTC" and not gate_open:
+                verdict = "🟡 门控拦截（等 BTC 站上 MA240）"
+            elif breakout:
+                verdict = f"🟢 触发突破（目标 `{raw_target_weight(bar):.1%}`）"
+            else:
+                verdict = f"⚪ 观望（距突破 `{dist_entry:+.1%}`）"
+            coin_lines.append(
+                f"• **{sym}** 空仓 ｜ 现价 `{bar.close:,.2f}` ｜ 趋势 `{speed_n}/3` ｜ 波动 `{bar.vol20d:.1%}` ｜ {verdict}"
+            )
+        else:
+            cur_w = qty * decimal(bar.close) / equity if equity > ZERO else ZERO
+            peak = max(peaks.get(sym) or bar.close, bar.close)
+            stop = max(bar.ll21, peak - ATR_STOP_MULT * bar.atr20, min(bar.ma60, bar.ma120, bar.ma240))
+            dist_stop = stop / bar.close - 1
+            coin_lines.append(
+                f"• **{sym}** 持仓 `{cur_w:.1%}`（目标 `{raw_target_weight(bar):.1%}`）｜ 现价 `{bar.close:,.2f}`"
+                f" ｜ 趋势 `{speed_n}/3` ｜ 距止损 `{dist_stop:+.1%}`"
+            )
+    return [header_sec, "\n".join(coin_lines)]
 
 
 def _notify(settings, title, body, template=None):
@@ -179,7 +236,19 @@ def run_cycle(client, settings: Settings, live=False, state_path: Path = STATE_F
                 completed_key = "last_completed_bar_ms" if live else "last_dry_run_bar_ms"
                 if state.get(completed_key) == bar_ms:
                     if force_notify:
-                        _notify(settings, f"4H 卫星 · {mode} · 测试通知", "本根已处理，未重复执行。", "blue")
+                        balances = client.get_account_balances()
+                        filters = client.get_exchange_filters(list(bars))
+                        earn = _earn(client, settings)
+                        marks = {sym: bar.close for sym, bar in bars.items()}
+                        equity = _equity(balances, marks, settings.quote_asset, earn, ledger)
+                        peak_key = "peak_close" if live else "dry_run_peak_close"
+                        sections = _build_market_sections(
+                            bars, balances, filters, earn, equity, settings.quote_asset,
+                            bar_ms, state, peak_key, ledger, settings,
+                        )
+                        sections.append("**🎯 本轮状态**：本根 4H 已处理完成，未重复下单。")
+                        _notify(settings, f"4H 卫星 · {mode} · 行情巡检", "\n---\n".join(sections),
+                                "green" if live else "blue")
                     return {"status": "SKIPPED", "bar_open_ms": bar_ms, "actions": rows}
                 return _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_ms, state,
                                       completed_key, mode, record, rows, ledger_path, ledger, skim_audit_path)
@@ -352,13 +421,16 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
         or bar_ms - state.get("last_skim_alert_bar_ms", -DAY_MS) >= DAY_MS
     )
     if alert or rows or force_notify or bar_ms % DAY_MS == 0:
-        when = datetime.fromtimestamp(bar_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        body = [f"**4H K 线**：{when} 开盘 | **权益**：{equity:.2f} {quote}"]
+        body = _build_market_sections(
+            bars, balances, filters, earn, equity, quote, bar_ms, state, peak_key, ledger, settings,
+        )
         if rows:
-            body.append("\n".join(
-                f"- {r.get('symbol', '')} {r.get('side', '')} `{r['status']}` {r.get('reason', '')} "
+            body.append("**🎯 本轮执行明细**：\n" + "\n".join(
+                f"• {r.get('symbol', '')} {r.get('side', '')} `{r['status']}` {r.get('reason', '')} "
                 f"{r.get('quantity') or ''} {r.get('detail', '')}" for r in rows
             ))
+        else:
+            body.append("**🎯 本轮动作**：无买卖或调仓信号，保持空仓/持仓观望。")
         if alert:
             body.append(skim["message"])
         blocked = any(r["status"] in {"WARNING", "BLOCKED"} for r in rows)
