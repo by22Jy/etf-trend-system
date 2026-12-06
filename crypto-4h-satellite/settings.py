@@ -78,7 +78,7 @@ class Settings:
 
     webhook_url: str = ""
     webhook_mentions: Tuple[str, ...] = field(default_factory=tuple)
-    webhook_mention_level: str = "important"
+    webhook_mention_level: str = "all"
 
     symbols: Tuple[str, ...] = SYMBOLS
     quote_asset: str = QUOTE_ASSET
@@ -116,7 +116,7 @@ def load_settings(env_path: Optional[Path] = None) -> Settings:
         proxy_url=_get_env("PROXY_URL", fenv, ""),
         webhook_url=_get_env("WEBHOOK_URL", fenv, ""),
         webhook_mentions=mentions,
-        webhook_mention_level=_get_env("WEBHOOK_MENTION_LEVEL", fenv, "important"),
+        webhook_mention_level=_get_env("WEBHOOK_MENTION_LEVEL", fenv, "all"),
         max_order_usd=_as_float(_get_env("MAX_ORDER_USD", fenv, ""), 150.0),
         max_total_order_usd=_as_float(_get_env("MAX_TOTAL_ORDER_USD", fenv, ""), 500.0),
         max_spread_pct=_as_float(_get_env("MAX_SPREAD_PCT", fenv, ""), 0.003),

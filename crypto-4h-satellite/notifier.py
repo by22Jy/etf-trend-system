@@ -76,7 +76,7 @@ def send_webhook(
     timeout: int = 10,
     template: Optional[str] = None,
     mentions: Optional[Sequence[str]] = None,
-    mention_level: str = "important",
+    mention_level: str = "all",
 ) -> bool:
     if not webhook_url:
         return False
