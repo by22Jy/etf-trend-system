@@ -1,0 +1,318 @@
+import csv
+import unittest
+from contextlib import redirect_stdout
+from dataclasses import replace
+from decimal import Decimal as D
+from functools import partial
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, call, create_autospec, patch
+
+import requests
+
+import live_bot
+from common.store import acquire_account_lock, atomic_write_json, read_json_safe
+from exchange.binance_spot import BinanceApiError, BinanceSpotClient, build_client_order_id
+from notifier import send_webhook
+from settings import BAR_MS, SYMBOLS, Settings
+from strategy import runner
+from tests.test_strategy import kline
+
+BTC, ETH, SOL, BNB = SYMBOLS
+BAR = 125 * BAR_MS
+MARKET = {"step_size": D("0.05"), "tick_size": D("0.05"), "min_qty": D("0.05"),
+          "min_notional": D("5"), "status": "TRADING"}
+SUPPORTED_EARN = {"supported": True, "product_id": "test-product", "position_usdt": 390}
+
+
+def balances(cash, *, locked=0, **coins):
+    return {"USDT": {"free": cash, "total": cash + locked, "locked": locked},
+            **{asset: {"free": qty, "total": qty} for asset, qty in coins.items()}}
+
+
+def read_rows(path):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.state = root / "state.json"
+        self.audit = root / "logs/execution_audit.csv"
+        self.skim_audit = root / "logs/skim_audit.csv"
+        self.lock = root / "account.lock"
+        self.settings = Settings()
+        self.client = create_autospec(BinanceSpotClient, instance=True, spec_set=True)
+        self.client.get_exchange_filters.return_value = dict.fromkeys(SYMBOLS, MARKET)
+        self.client.get_book_ticker.return_value = {"bid": 100.01, "ask": 100.03, "mid": 100.02, "spread_pct": 0.0002}
+        self.client.get_account_balances.return_value = balances(400)
+        self.client.get_order_by_client_id.return_value = None
+        self.client.place_ioc_limit_order.return_value = {"status": "FILLED"}
+        self.notice = self.enterContext(patch.object(runner, "send_webhook", return_value=True))
+        self.enterContext(patch.object(requests.Session, "request", side_effect=AssertionError("No network in these tests")))
+        self.candles()
+
+    def candles(self, *, bar=BAR, **closes):
+        self.bars = {sym: [kline(i, 100) for i in range(bar // BAR_MS - 124, bar // BAR_MS)] +
+                     [kline(bar // BAR_MS, closes.get(sym, 100))] for sym in SYMBOLS}
+        self.client.get_klines_4h.side_effect = lambda symbol, **_: self.bars[symbol]
+
+    def cycle(self, *, live=True):
+        return runner.run_cycle(self.client, self.settings, live=live, state_path=self.state,
+                                audit_path=self.audit, lock_path=self.lock)
+
+    def cli(self, *args):
+        with (patch.object(live_bot, "load_settings", return_value=self.settings),
+              patch.object(live_bot, "BinanceSpotClient", return_value=self.client),
+              patch.object(live_bot, "run_cycle", partial(runner.run_cycle, state_path=self.state,
+                                                        audit_path=self.audit, lock_path=self.lock)),
+              patch.object(live_bot, "ack_skim", partial(runner.ack_skim, state_path=self.state,
+                                                       skim_audit_path=self.skim_audit, lock_path=self.lock)),
+              patch.object(live_bot, "show_status", partial(runner.show_status, state_path=self.state)),
+              redirect_stdout(StringIO()) as stdout):
+            self.assertEqual(live_bot.main(list(args)), 0)
+        return stdout.getvalue()
+
+    def assert_no_earn_writes(self):
+        self.client.redeem_simple_earn_usdt.assert_not_called()
+        self.client.subscribe_simple_earn_usdt.assert_not_called()
+
+    def test_cli_defaults_to_dry_run_with_no_order_or_earn_writes(self):
+        self.settings = replace(self.settings, enable_simple_earn=True)
+        self.candles(SOLUSDT=110)
+        self.client.get_account_balances.return_value = balances(10)
+        self.client.probe_simple_earn_usdt.return_value = SUPPORTED_EARN
+        output = self.cli()
+        self.assertIn("DRY_RUN", output)
+        self.assertIn("COMPLETED", output)
+        self.client.get_order_by_client_id.assert_not_called()
+        self.client.place_ioc_limit_order.assert_not_called()
+        self.assert_no_earn_writes()
+        state = read_json_safe(self.state)
+        self.assertEqual(state["last_dry_run_bar_ms"], BAR)
+        self.assertNotIn("last_completed_bar_ms", state)
+        self.assertEqual([(r["side"], r["mode"], r["status"]) for r in read_rows(self.audit)],
+                         [("REDEEM", "DRY_RUN", "DRY_RUN"), ("BUY", "DRY_RUN", "DRY_RUN")])
+        self.assertIn("权益 400.00 USDT", self.cli("--mode", "status"))
+        self.assertIn("SOLUSDT 空仓", self.cli("--mode", "status"))
+
+    def test_cli_live_sells_then_refreshes_on_partial_fill_before_buy_with_ioc_precision(self):
+        self.settings = replace(self.settings, max_order_usd=90)
+        self.candles(BTCUSDT=90, SOLUSDT=110)
+        self.client.get_account_balances.side_effect = [balances(3, BTC=2.677), balances(105, BTC=1.677),
+                                                        balances(44.85, BTC=1.677, SOL=0.60)]
+        self.client.place_ioc_limit_order.side_effect = [{"status": "EXPIRED", "executedQty": "1"}, {"status": "FILLED"}]
+        self.cli("--live")
+        btc_id, sol_id = build_client_order_id(BAR, BTC, "SELL"), build_client_order_id(BAR, SOL, "BUY")
+        operations = [c for c in self.client.mock_calls if c[0] in
+                      {"get_account_balances", "place_ioc_limit_order", "get_order_by_client_id"}]
+        self.assertEqual(operations, [
+            call.get_account_balances(),
+            call.get_order_by_client_id(BTC, btc_id),
+            call.place_ioc_limit_order(BTC, "SELL", D("2.65"), D("99.80"), btc_id),
+            call.get_account_balances(),
+            call.get_order_by_client_id(SOL, sol_id),
+            call.place_ioc_limit_order(SOL, "BUY", D("0.60"), D("100.25"), sol_id),
+            call.get_account_balances(),
+        ])
+        self.assertGreater(D("2.65") * D("99.80"), self.settings.max_order_usd)
+        self.assertEqual([r["executed_qty"] for r in read_rows(self.audit)], ["1", ""])
+        self.client.probe_simple_earn_usdt.assert_not_called()
+        self.assert_no_earn_writes()
+
+    def test_unsynchronized_candles_abort_before_account_or_order_calls(self):
+        self.candles(SOLUSDT=110)
+        self.bars[BNB][-1]["close_time"] -= 1  # same open_time cannot hide a different close_time
+        with self.assertRaisesRegex(ValueError, "不同步"):
+            self.cycle()
+        self.client.get_account_balances.assert_not_called()
+        self.client.place_ioc_limit_order.assert_not_called()
+        self.assertFalse(self.state.exists())
+        self.assertEqual(read_rows(self.audit)[0]["status"], "ERROR")
+
+    def test_same_bar_repeat_skips_and_does_not_lookup_or_place_again(self):
+        self.candles(SOLUSDT=110)
+        self.assertEqual(self.cycle()["status"], "COMPLETED")
+        self.assertEqual(self.cycle()["status"], "SKIPPED")
+        self.assertEqual(read_json_safe(self.state)["last_completed_bar_ms"], BAR)
+        self.assertEqual(len(read_rows(self.audit)), 1)
+        self.client.get_order_by_client_id.assert_called_once()
+        self.client.place_ioc_limit_order.assert_called_once()
+
+    def test_recovery_reuses_terminal_orders_without_resubmitting(self):
+        self.candles(SOLUSDT=110, BTCUSDT=110, ETHUSDT=110)
+        states = {BTC: "FILLED", ETH: "CANCELED", SOL: "EXPIRED"}
+        self.client.get_order_by_client_id.side_effect = lambda sym, _: {"status": states[sym], "executedQty": "0.1"}
+        result = self.cycle()
+        self.assertEqual(result["status"], "COMPLETED")
+        self.assertEqual([(r["symbol"], r["status"], r["detail"], r["executed_qty"]) for r in read_rows(self.audit)],
+                         [(sym, state, "REUSED", "0.1") for sym, state in states.items()])
+        self.client.place_ioc_limit_order.assert_not_called()
+        self.assertNotIn("pending_cycle", read_json_safe(self.state))
+
+    def test_existing_open_or_unknown_order_aborts_before_other_symbols(self):
+        self.candles(BTCUSDT=110, ETHUSDT=110)
+        for order in ({"status": "NEW"}, {"status": "PARTIALLY_FILLED"}, {}):
+            with self.subTest(order=order):
+                self.client.get_order_by_client_id.reset_mock()
+                self.client.get_order_by_client_id.return_value = order
+                with self.assertRaisesRegex(RuntimeError, "尚未确认结束"):
+                    self.cycle()
+                self.client.get_order_by_client_id.assert_called_once_with(BTC, build_client_order_id(BAR, BTC, "BUY"))
+                self.client.place_ioc_limit_order.assert_not_called()
+                self.assertNotIn("last_completed_bar_ms", read_json_safe(self.state))
+        self.candles(bar=BAR + BAR_MS, BTCUSDT=110, ETHUSDT=110)
+        self.client.get_order_by_client_id.return_value = {"status": "NEW"}
+        with self.assertRaisesRegex(RuntimeError, "上一根 K 线"):
+            self.cycle()
+        self.client.place_ioc_limit_order.assert_not_called()
+
+    def test_ambiguous_submit_persists_intent_and_blocks_same_and_later_bar_until_reconciled(self):
+        self.candles(SOLUSDT=110)
+        cid = build_client_order_id(BAR, SOL, "BUY")
+
+        def timed_out(*args):
+            self.assertEqual(read_json_safe(self.state)["pending_cycle"]["attempted"], [cid])
+            raise BinanceApiError("timeout")
+
+        self.client.place_ioc_limit_order.side_effect = timed_out
+        with self.assertRaisesRegex(BinanceApiError, "timeout"):
+            self.cycle()
+        with self.assertRaisesRegex(RuntimeError, "不重发"):
+            self.cycle()
+        self.candles(bar=BAR + BAR_MS, SOLUSDT=110)
+        with self.assertRaisesRegex(RuntimeError, "不重发"):
+            self.cycle()
+        self.client.place_ioc_limit_order.assert_called_once()
+        self.assertNotIn("last_completed_bar_ms", read_json_safe(self.state))
+        self.assertEqual(read_json_safe(self.state)["pending_cycle"]["attempted"], [cid])
+
+        self.client.get_order_by_client_id.return_value = {"status": "FILLED", "executedQty": "0.95"}
+        self.client.get_account_balances.return_value = balances(305, SOL=0.95)
+        self.assertEqual(self.cycle()["status"], "COMPLETED")
+        self.client.place_ioc_limit_order.assert_called_once()
+        self.assertNotIn("pending_cycle", read_json_safe(self.state))
+
+    def test_wide_spread_blocks_only_its_symbol_without_taking_other_candidates_budget(self):
+        self.candles(BTCUSDT=110, SOLUSDT=110)
+        self.client.get_account_balances.return_value = balances(60, locked=340)
+        self.client.get_book_ticker.side_effect = lambda sym: {**self.client.get_book_ticker.return_value,
+                                                              "spread_pct": 0.00301 if sym == BTC else 0.003}
+        result = self.cycle()
+        blocked, filled = result["actions"]
+        self.assertEqual((blocked["symbol"], blocked["status"]), (BTC, "BLOCKED"))
+        self.assertIn("SPREAD_TOO_WIDE", blocked["detail"])
+        self.assertEqual((filled["symbol"], filled["status"]), (SOL, "FILLED"))
+        self.client.place_ioc_limit_order.assert_called_once_with(SOL, "BUY", D("0.55"), D("100.25"),
+                                                                 build_client_order_id(BAR, SOL, "BUY"))
+
+    def test_enabled_earn_degrades_to_spot_when_subaccount_unsupported(self):
+        self.settings = replace(self.settings, enable_simple_earn=True)
+        self.candles(SOLUSDT=110)
+        self.client.probe_simple_earn_usdt.return_value = {"supported": False, "reason": "subaccount"}
+        self.assertEqual(self.cycle()["status"], "COMPLETED")
+        self.client.probe_simple_earn_usdt.assert_called_once()
+        self.client.place_ioc_limit_order.assert_called_once()
+        self.assert_no_earn_writes()
+
+    def test_supported_earn_redeems_before_buy_and_subscribes_leftover_after_fill(self):
+        self.settings = replace(self.settings, enable_simple_earn=True)
+        self.candles(SOLUSDT=110)
+        self.client.probe_simple_earn_usdt.side_effect = [SUPPORTED_EARN, {**SUPPORTED_EARN, "position_usdt": 299.49748743}]
+        self.client.get_account_balances.side_effect = [balances(10), balances(100.50251257), balances(40.35251257, SOL=0.60)]
+        self.client.redeem_simple_earn_usdt.return_value = {"success": True}
+        self.client.subscribe_simple_earn_usdt.return_value = {"success": True}
+        self.client.place_ioc_limit_order.return_value = {"status": "EXPIRED", "executedQty": "0.6"}
+        result = self.cycle()
+        operations = [c for c in self.client.mock_calls if c[0] in {"get_account_balances", "redeem_simple_earn_usdt",
+                                                                  "place_ioc_limit_order", "subscribe_simple_earn_usdt"}]
+        self.assertEqual(operations, [call.get_account_balances(), call.redeem_simple_earn_usdt("test-product", 90.50251257),
+                                     call.get_account_balances(),
+                                     call.place_ioc_limit_order(SOL, "BUY", D("0.95"), D("100.25"),
+                                                                build_client_order_id(BAR, SOL, "BUY")),
+                                     call.get_account_balances(), call.subscribe_simple_earn_usdt("test-product", 35.35251257)])
+        self.assertEqual([(r["side"], r["status"]) for r in result["actions"]],
+                         [("REDEEM", "CONFIRMED"), ("BUY", "EXPIRED"), ("SUBSCRIBE", "SUBMITTED")])
+
+    def test_earn_redeem_not_credited_does_not_force_unfunded_buy_or_subscribe(self):
+        self.settings = replace(self.settings, enable_simple_earn=True)
+        self.candles(SOLUSDT=110)
+        self.client.probe_simple_earn_usdt.return_value = SUPPORTED_EARN
+        self.client.get_account_balances.return_value = balances(3)
+        self.client.redeem_simple_earn_usdt.return_value = {"success": True}
+        result = self.cycle()
+        self.client.redeem_simple_earn_usdt.assert_called_once()
+        self.client.place_ioc_limit_order.assert_not_called()
+        self.client.subscribe_simple_earn_usdt.assert_not_called()
+        self.assertEqual([(r["side"], r["status"]) for r in result["actions"]],
+                         [("REDEEM", "WARNING"), ("BUY", "BLOCKED")])
+        self.assertEqual(result["actions"][-1]["detail"], "BELOW_MIN_NOTIONAL")
+
+    def test_skim_alert_at_threshold_and_at_most_once_per_24_hours_for_same_hwm(self):
+        self.client.get_account_balances.return_value = balances(520)
+        for hours in (0, 4, 20, 24):
+            self.candles(bar=BAR + hours // 4 * BAR_MS)
+            self.cycle()
+        alerts = [c for c in self.notice.call_args_list if "抽水提醒" in c.args[1]]
+        self.assertEqual(len(alerts), 2)
+        for notice in alerts:
+            self.assertEqual(notice.kwargs["template"], "orange")
+            self.assertIn("--amount 60.00", notice.args[2])
+        self.assertEqual(read_json_safe(self.state)["last_skim_alert_bar_ms"], BAR + 6 * BAR_MS)
+
+    def test_ack_skim_cli_persists_state_and_appends_audit(self):
+        atomic_write_json(self.state, {"skim_hwm_usd": 400, "skim_count": 1, "skim_total_usd": 10,
+                                      "last_skim_alert_bar_ms": BAR, "last_skim_alert_hwm": 400,
+                                      "last_completed_bar_ms": BAR})
+        self.client.get_account_balances.return_value = balances(460)
+        output = self.cli("--mode", "ack-skim", "--amount", "60")
+        self.assertIn("60.00 USDT", output)
+        self.assertEqual(read_json_safe(self.state), {"last_completed_bar_ms": BAR,
+                                                     "skim_hwm_usd": 460, "skim_count": 2, "skim_total_usd": 70})
+        row, = read_rows(self.skim_audit)
+        self.assertTrue(row.pop("timestamp_utc"))
+        self.assertEqual(row, {"actual_amount_usd": "60.0", "current_equity_usd": "460.0", "previous_hwm_usd": "400.0",
+                               "skim_hwm_usd": "460.0", "skim_count": "2", "skim_total_usd": "70.0"})
+        self.client.place_ioc_limit_order.assert_not_called()
+        self.assert_no_earn_writes()
+
+    def test_account_lock_is_exclusive_and_released(self):
+        with acquire_account_lock(self.lock):
+            with self.assertRaisesRegex(RuntimeError, "共享锁"):
+                self.cycle()
+        self.client.get_klines_4h.assert_not_called()
+        self.assertEqual(self.cycle()["status"], "COMPLETED")
+
+    def test_atomic_replace_failure_does_not_corrupt_previous_state(self):
+        self.assertEqual(read_json_safe(self.state), {})
+        atomic_write_json(self.state, {"marker": "前一根"})
+        with patch("common.store.os.replace", side_effect=OSError("simulated replacement failure")):
+            with self.assertRaises(OSError):
+                atomic_write_json(self.state, {"marker": "下一根"})
+        self.assertEqual(read_json_safe(self.state), {"marker": "前一根"})
+        atomic_write_json(self.state, {"marker": "下一根"})
+        self.assertEqual(read_json_safe(self.state), {"marker": "下一根"})
+
+
+class NotifierTests(unittest.TestCase):
+    def test_feishu_card_has_header_sections_and_deduplicated_mentions(self):
+        url = "https://open.feishu.cn/open-apis/bot/v2/hook/test-token"
+        response = Mock(status_code=200, json=Mock(return_value={"code": 0}))
+        with patch("notifier.requests.post", return_value=response) as post:
+            self.assertTrue(send_webhook(url, "抽水提醒", "权益 520\n---\n建议 **60 USDT**",
+                                         mentions=("id:ou_test", "id:ou_test"), mention_level="alert"))
+        post.assert_called_once_with(url, timeout=10, proxies=None, json={
+            "msg_type": "interactive", "card": {"config": {"wide_screen_mode": True},
+            "header": {"title": {"tag": "plain_text", "content": "抽水提醒"}, "template": "orange"},
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "权益 520"}}, {"tag": "hr"},
+                         {"tag": "div", "text": {"tag": "lark_md", "content": "建议 **60 USDT**"}}, {"tag": "hr"},
+                         {"tag": "div", "text": {"tag": "lark_md", "content": "🔔 提醒：<at id=ou_test></at>"}}]},
+        })
+
+    def test_missing_webhook_url_is_silent_and_never_posts(self):
+        with patch("notifier.requests.post") as post, redirect_stdout(StringIO()) as stdout:
+            self.assertFalse(send_webhook(Settings().webhook_url, "title", "body"))
+        post.assert_not_called()
+        self.assertEqual(stdout.getvalue(), "")
