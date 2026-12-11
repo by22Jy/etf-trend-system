@@ -253,7 +253,7 @@ class TestEarnSharedHelpers(unittest.TestCase):
                 patch.object(eo, "send_webhook") as webhook, redirect_stdout(io.StringIO()):
             eo.run_optimize_mode(_cfg(wallet_type="MAIN", earn_whitelist=("USDC",)),
                                  is_live=True, status_only=False, run_id="noop")
-        self.assertIn("USDC001: $600.00 @ 4.38%", webhook.call_args.kwargs["body"])
+        self.assertIn("USDC001: **$600.00** @ 4.38%", webhook.call_args.kwargs["body"])
         self.assertIn("本次无操作", webhook.call_args.kwargs["body"])
         self.assertEqual(client.subscribes + client.redeems + client.spot_orders, [])
 

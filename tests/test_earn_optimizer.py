@@ -9,7 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -427,8 +427,9 @@ class TestEarnOptimizerV2(unittest.TestCase):
     def test_15_first_friday_holdings_failure_raises_and_sell_slice_below_cap(self):
         cfg = _cfg(earn_max_single_swap_usd=2000.0)
         # (a) 首周五重建持仓异常 -> 必须抛 RuntimeError（不得吞异常返回 0）
+        fresh_sig_date = (datetime.now(ET_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
         (self.tmp / "pending_plan.json").write_text(json.dumps({
-            "plan_id": "plan_20261127", "signal_date": "2026-11-27", "degraded": False, "signal_valid_for_live": True,
+            "plan_id": f"plan_{fresh_sig_date.replace('-', '')}", "signal_date": fresh_sig_date, "degraded": False, "signal_valid_for_live": True,
             "is_first_friday_of_month": True, "desired_active_symbols": ["SPY"],
             "target_weights_if_active": {"SPY": 0.5}, "ref_closes": {"SPY": 500.0}, "intents": [],
         }))
