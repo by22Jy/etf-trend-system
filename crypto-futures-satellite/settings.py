@@ -22,6 +22,8 @@ class Settings:
     api_secret: str = ""
     webhook: str = ""
     webhook_secret: str = ""
+    webhook_mentions: tuple = ()
+    webhook_mention_level: str = "all"
     data_dir: Path = ROOT / "data"
     log_dir: Path = ROOT / "logs"
 
@@ -53,4 +55,12 @@ class Settings:
             api_secret=values.get("FUTURES_BINANCE_API_SECRET", ""),
             webhook=values.get("FUTURES_FEISHU_WEBHOOK", ""),
             webhook_secret=values.get("FUTURES_FEISHU_SECRET", ""),
+            webhook_mentions=tuple(
+                x.strip()
+                for x in values.get("FUTURES_FEISHU_MENTIONS", values.get("WEBHOOK_MENTIONS", "")).split(",")
+                if x.strip()
+            ),
+            webhook_mention_level=values.get(
+                "FUTURES_FEISHU_MENTION_LEVEL", values.get("WEBHOOK_MENTION_LEVEL", "all")
+            ).strip().lower() or "all",
         )

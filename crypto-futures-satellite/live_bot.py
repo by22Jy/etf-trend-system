@@ -36,7 +36,7 @@ def _run_loop(cfg, store, api, notify, mode, poll_seconds, force_notify, stop_ev
             except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
                 print(f"{mode}: {exc}", file=sys.stderr, flush=True)
                 if notify:
-                    notify(f"H2 {mode} 巡检异常", str(exc), "red")
+                    notify(f"永续合约 1H 卫星 · {mode} · 巡检异常", str(exc), "red")
             if stop.wait(poll_seconds):
                 break
     finally:
@@ -72,7 +72,8 @@ def main(argv=None):
     try:
         cfg = Settings.load()
         if args.mode in ("paper", "live"):
-            notify = partial(send_card, cfg.webhook, cfg.webhook_secret)
+            notify = partial(send_card, cfg.webhook, cfg.webhook_secret,
+                             mentions=cfg.webhook_mentions, mention_level=cfg.webhook_mention_level)
         store = Store(cfg, mode)
         with store.lock():
             if args.mode == "status":
@@ -97,7 +98,7 @@ def main(argv=None):
     except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
         print(f"{mode}: {exc}", file=sys.stderr)
         if notify and "H2 already running" not in str(exc):
-            notify(f"H2 {mode} 巡检异常", str(exc), "red")
+            notify(f"永续合约 1H 卫星 · {mode} · 巡检异常", str(exc), "red")
         return 1
     return 0
 

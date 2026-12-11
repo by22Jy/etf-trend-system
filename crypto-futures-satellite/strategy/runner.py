@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
@@ -559,6 +559,50 @@ class Runner:
         self.save()
         return self.state["breaker"]
 
+    def _format_card(self, equity):
+        bj = datetime.fromtimestamp(self.now / 1000, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M 北京时间")
+        base_cap = float(self.cfg.max_capital_usd)
+        pnl = equity - base_cap
+        pnl_pct = (pnl / base_cap * 100.0) if base_cap > 0 else 0.0
+        bal = self.state.get("balance")
+        bal_str = f"{bal:.2f} USDT" if isinstance(bal, (int, float)) else "—"
+        hwm = float(self.state.get("skim_hwm_usd") or base_cap)
+        skim_line = hwm * 1.30
+        summary = "\n".join([
+            f"**🕒 巡检时间**：{bj}",
+            f"**💰 当前权益**：**{equity:.2f} USDT**（相对 {base_cap:.0f}U **{pnl:+.2f} USDT / {pnl_pct:+.2f}%**）",
+            f"**🏦 账户余额**：{bal_str} ｜ **抽水触发线**：{skim_line:.2f} USDT",
+        ])
+
+        if self.positions:
+            pos_lines = [f"**📊 当前持仓（共 {len(self.positions)} 笔）**："]
+            for sym, p in sorted(self.positions.items()):
+                side_txt = "🟢 多" if p["direction"] == 1 else "🔴 空"
+                entry = float(p["entry"])
+                qty = float(p["qty"])
+                lev = int(p.get("leverage") or 1)
+                stop = float(p["stop"])
+                trail_tag = "追踪" if p.get("trailing") else "初始"
+                try:
+                    mk = self.mark(sym)
+                    upnl = p["direction"] * (mk - entry) * qty
+                    upnl_pct = p["direction"] * (mk / entry - 1.0) * 100.0 if entry > 0 else 0.0
+                    px_str = f"{entry:g} → {mk:g}（浮盈 **{upnl:+.2f} U / {upnl_pct:+.2f}%**）"
+                except (KeyError, ValueError):
+                    px_str = f"入场 {entry:g}"
+                pos_lines.append(
+                    f"• **{sym}** {side_txt} {lev}x ｜ 数量 {qty:g} ｜ {px_str} ｜ {trail_tag}止损 {stop:g}"
+                )
+            pos_sec = "\n".join(pos_lines)
+        else:
+            pos_sec = "**📊 当前持仓**：空仓观望（0 笔）"
+
+        if self.messages:
+            act_sec = "**🎯 本轮触发动作**：\n" + "\n".join(f"• {m}" for m in self.messages)
+        else:
+            act_sec = "**🎯 本轮状态**：无新开平仓，15 秒高频盯盘与 1H 三榜扫描正常。"
+        return "\n---\n".join([summary, pos_sec, act_sec])
+
     def _skim(self, equity):
         hwm = self.state["skim_hwm_usd"]
         if self.state["skim"] is None and equity >= hwm * 1.30:
@@ -567,7 +611,8 @@ class Runner:
         skim = self.state["skim"]
         if skim and not skim["notified"]:
             flag = " --i-understand-real-money" if self.live else ""
-            if self.notify(f"H2 {self.store.label} 盈利抽水", f"建议手动抽出 {skim['amount']:.2f} USDT 回美股主仓。\n"
+            mode_label = "实盘" if self.live else "模拟盘"
+            if self.notify(f"永续合约 1H 卫星 · {mode_label} · 盈利抽水", f"建议手动抽出 **{skim['amount']:.2f} USDT** 回美股主仓。\n"
                            f"完成后执行 --mode ack-skim --amount <实际金额>{flag}。", "orange"):
                 skim["notified"] = True
                 self.save()
@@ -622,9 +667,11 @@ class Runner:
             if errors:
                 raise RuntimeError("; ".join(errors))
             self._skim(equity)
-            if force_notify:
-                self.messages.append(f"Equity {equity:.2f} USDT | {len(self.positions)} positions")
+            should_notify = bool(self.messages) or force_notify
         finally:
             self.store.flush(self.state)
-            if self.messages:
-                self.notify(f"H2 {self.store.mode}", "\n".join(self.messages), "blue")
+            if self.messages or locals().get("should_notify"):
+                eq_val = float(self.state.get("last_equity") or self.cfg.max_capital_usd)
+                mode_label = "实盘 (LIVE)" if self.live else "模拟盘 (PAPER_ONLY)"
+                color = "orange" if self.state.get("breaker") else ("green" if self.live else "blue")
+                self.notify(f"永续合约 1H 卫星 · {mode_label}", self._format_card(eq_val), color)
