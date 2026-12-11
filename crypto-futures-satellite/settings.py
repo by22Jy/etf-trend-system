@@ -1,0 +1,52 @@
+"""Frozen H2 parameters and local credentials."""
+from dataclasses import dataclass
+import math
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+PAPER = "PAPER_ONLY"
+LIVE = "LIVE_REAL_MONEY"
+
+
+@dataclass(frozen=True)
+class Settings:
+    min_quote_volume_24h: float = 50_000_000
+    rank_top_n: int = 20
+    max_capital_usd: float = 500
+    max_leverage: int = 8
+    fee: float = 0.0005
+    slippage: float = 0.0005
+    api_key: str = ""
+    api_secret: str = ""
+    webhook: str = ""
+    webhook_secret: str = ""
+    data_dir: Path = ROOT / "data"
+    log_dir: Path = ROOT / "logs"
+
+    def __post_init__(self):
+        if not (math.isfinite(self.min_quote_volume_24h) and self.min_quote_volume_24h >= 0
+                and self.rank_top_n > 0 and math.isfinite(self.max_capital_usd)
+                and self.max_capital_usd > 0 and 1 <= self.max_leverage <= 125
+                and 0 <= self.fee < 1 and 0 <= self.slippage < 1):
+            raise ValueError("invalid H2 configuration")
+
+    @classmethod
+    def load(cls):
+        values = {}
+        if (ROOT / ".env").is_file():
+            for line in (ROOT / ".env").read_text().splitlines():
+                if line.strip() and not line.lstrip().startswith("#"):
+                    key, val = line.split("=", 1)
+                    values[key.strip()] = val.strip().strip('"\'')
+        values.update(os.environ)
+        return cls(
+            min_quote_volume_24h=float(values.get("FUTURES_MIN_QUOTE_VOLUME_24H", "50000000")),
+            rank_top_n=int(values.get("FUTURES_RANK_TOP_N", "20")),
+            max_capital_usd=float(values.get("FUTURES_MAX_CAPITAL_USD", "500")),
+            max_leverage=int(values.get("FUTURES_MAX_LEVERAGE", "8")),
+            api_key=values.get("FUTURES_BINANCE_API_KEY", ""),
+            api_secret=values.get("FUTURES_BINANCE_API_SECRET", ""),
+            webhook=values.get("FUTURES_FEISHU_WEBHOOK", ""),
+            webhook_secret=values.get("FUTURES_FEISHU_SECRET", ""),
+        )
