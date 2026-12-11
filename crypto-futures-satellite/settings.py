@@ -11,8 +11,9 @@ LIVE = "LIVE_REAL_MONEY"
 
 @dataclass(frozen=True)
 class Settings:
-    min_quote_volume_24h: float = 50_000_000
-    rank_top_n: int = 20
+    min_quote_volume_24h: float = 5_000_000
+    rank_change_size: int = 25
+    rank_volume_size: int = 35
     max_capital_usd: float = 500
     max_leverage: int = 8
     fee: float = 0.0005
@@ -26,7 +27,9 @@ class Settings:
 
     def __post_init__(self):
         if not (math.isfinite(self.min_quote_volume_24h) and self.min_quote_volume_24h >= 0
-                and self.rank_top_n > 0 and math.isfinite(self.max_capital_usd)
+                and self.rank_change_size >= 0 and self.rank_volume_size >= 0
+                and (self.rank_change_size > 0 or self.rank_volume_size > 0)
+                and math.isfinite(self.max_capital_usd)
                 and self.max_capital_usd > 0 and 1 <= self.max_leverage <= 125
                 and 0 <= self.fee < 1 and 0 <= self.slippage < 1):
             raise ValueError("invalid H2 configuration")
@@ -41,8 +44,9 @@ class Settings:
                     values[key.strip()] = val.strip().strip('"\'')
         values.update(os.environ)
         return cls(
-            min_quote_volume_24h=float(values.get("FUTURES_MIN_QUOTE_VOLUME_24H", "50000000")),
-            rank_top_n=int(values.get("FUTURES_RANK_TOP_N", "20")),
+            min_quote_volume_24h=float(values.get("FUTURES_MIN_QUOTE_VOLUME_24H", "5000000")),
+            rank_change_size=int(values.get("FUTURES_RANK_CHANGE_SIZE", "25")),
+            rank_volume_size=int(values.get("FUTURES_RANK_VOLUME_SIZE", values.get("FUTURES_RANK_TOP_N", "35"))),
             max_capital_usd=float(values.get("FUTURES_MAX_CAPITAL_USD", "500")),
             max_leverage=int(values.get("FUTURES_MAX_LEVERAGE", "8")),
             api_key=values.get("FUTURES_BINANCE_API_KEY", ""),

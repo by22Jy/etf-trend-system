@@ -46,14 +46,37 @@ class EngineTests(unittest.TestCase):
         rows = bars(60 * B)
         self.assertIsNone(e.indicators(rows[:15] + rows[16:], 61 * B, 60 * B))
 
-    def test_universe_only_exchange_eligibility_then_rank_plus_held(self):
-        names = [META, dict(META, symbol="GOLDUSDT"), dict(META, symbol="DEADUSDT", status="BREAK"),
-                 dict(META, symbol="USDC", quoteAsset="USDC"), dict(META, symbol="DELIVERY", contractType="CURRENT_QUARTER")]
-        tickers = [{"symbol": r["symbol"], "quoteVolume": str(v)} for r, v in zip(names, (50e6, 75e6, 99e6, 99e6, 99e6))]
-        self.assertEqual(e.universe(names, tickers, ["OLD"], replace(self.cfg, rank_top_n=1)), {"GOLDUSDT", "OLD"})
-        self.assertEqual(e.universe(names, tickers, [], self.cfg), {"GOLDUSDT", "XUSDT"})
-        tickers[0]["quoteVolume"] = "49999999"
-        self.assertEqual(e.universe(names, tickers, [], self.cfg), {"GOLDUSDT"})
+    def test_universe_three_board_union_gainers_losers_volume_plus_held(self):
+        names = [
+            META,
+            dict(META, symbol="GOLDUSDT"),
+            dict(META, symbol="PUMPUSDT"),
+            dict(META, symbol="DUMPUSDT"),
+            dict(META, symbol="MIDUSDT"),
+            dict(META, symbol="STALEUSDT"),
+            dict(META, symbol="DEADUSDT", status="BREAK"),
+            dict(META, symbol="USDC", quoteAsset="USDC"),
+            dict(META, symbol="DELIVERY", contractType="CURRENT_QUARTER"),
+        ]
+        now_ms = 1_700_000_000_000
+        tickers = [
+            {"symbol": "XUSDT", "quoteVolume": "100000000", "priceChangePercent": "0.5", "lastPrice": "10", "closeTime": now_ms},
+            {"symbol": "GOLDUSDT", "quoteVolume": "80000000", "priceChangePercent": "0.1", "lastPrice": "2500", "closeTime": now_ms},
+            {"symbol": "PUMPUSDT", "quoteVolume": "6000000", "priceChangePercent": "25.0", "lastPrice": "1.2", "closeTime": now_ms},
+            {"symbol": "DUMPUSDT", "quoteVolume": "6000000", "priceChangePercent": "-18.0", "lastPrice": "0.8", "closeTime": now_ms},
+            {"symbol": "MIDUSDT", "quoteVolume": "4999999", "priceChangePercent": "40.0", "lastPrice": "2.0", "closeTime": now_ms},
+            {"symbol": "STALEUSDT", "quoteVolume": "99000000", "priceChangePercent": "30.0", "lastPrice": "5.0", "closeTime": now_ms - 180_000},
+            {"symbol": "DEADUSDT", "quoteVolume": "99000000", "priceChangePercent": "30.0", "lastPrice": "5.0", "closeTime": now_ms},
+            {"symbol": "USDC", "quoteVolume": "99000000", "priceChangePercent": "30.0", "lastPrice": "5.0", "closeTime": now_ms},
+            {"symbol": "DELIVERY", "quoteVolume": "99000000", "priceChangePercent": "30.0", "lastPrice": "5.0", "closeTime": now_ms},
+        ]
+        # 涨幅 Top1 (PUMPUSDT) + 跌幅 Top1 (DUMPUSDT) + 成交额补齐 Top1 (XUSDT) + 已持仓 (OLD)
+        narrow = replace(self.cfg, rank_change_size=1, rank_volume_size=1)
+        self.assertEqual(e.universe(names, tickers, ["OLD"], narrow, now_ms=now_ms),
+                         {"PUMPUSDT", "DUMPUSDT", "XUSDT", "OLD"})
+        # 默认 $5M 门槛下：剔除 MIDUSDT (<$5M) 与 STALEUSDT (超时)，保留其余 4 个（含非 Crypto 的 GOLDUSDT）
+        self.assertEqual(e.universe(names, tickers, [], self.cfg, now_ms=now_ms),
+                         {"PUMPUSDT", "DUMPUSDT", "XUSDT", "GOLDUSDT"})
 
     def test_long_entry_guards_and_score(self):
         self.assertEqual(e.entry_signal(self.ind, 105, 105.1, 0.0005), (1, -2.0))

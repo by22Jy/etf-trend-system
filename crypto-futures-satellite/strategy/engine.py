@@ -51,12 +51,45 @@ def indicators(rows, now_ms, bar_ms):
                       volumes[-1] / mean_vol if mean_vol else 0.0)
 
 
-def universe(info, tickers, held, cfg):
+def universe(info, tickers, held, cfg, now_ms=None):
     eligible = {r["symbol"] for r in info if (r["status"], r["contractType"], r["quoteAsset"])
                 == ("TRADING", "PERPETUAL", "USDT")}
-    volumes = [(float(r["quoteVolume"]), r["symbol"]) for r in tickers if r["symbol"] in eligible]
-    ranked = sorted(((-v, s) for v, s in volumes if isfinite(v) and v >= cfg.min_quote_volume_24h))
-    return {s for _, s in ranked[:cfg.rank_top_n]} | set(held)
+    rows = []
+    for r in tickers:
+        sym = r.get("symbol")
+        if sym not in eligible:
+            continue
+        try:
+            vol = float(r["quoteVolume"])
+            chg = float(r.get("priceChangePercent", 0.0))
+            last = float(r.get("lastPrice", 1.0))
+            close_ms = float(r["closeTime"]) if "closeTime" in r and r["closeTime"] is not None else None
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (isfinite(vol) and isfinite(chg) and isfinite(last) and last > 0 and vol >= cfg.min_quote_volume_24h):
+            continue
+        if now_ms is not None and close_ms is not None and (not isfinite(close_ms) or abs(now_ms - close_ms) > 120_000):
+            continue
+        rows.append((sym, vol, chg))
+
+    selected = []
+    if cfg.rank_change_size > 0:
+        gainers = sorted((r for r in rows if r[2] > 0), key=lambda r: (-r[2], r[0]))[:cfg.rank_change_size]
+        losers = sorted((r for r in rows if r[2] < 0), key=lambda r: (r[2], r[0]))[:cfg.rank_change_size]
+        selected.extend(r[0] for r in gainers)
+        selected.extend(r[0] for r in losers)
+    seen = set(selected)
+    if cfg.rank_volume_size > 0:
+        added = 0
+        for sym, _, _ in sorted(rows, key=lambda r: (-r[1], r[0])):
+            if sym in seen:
+                continue
+            selected.append(sym)
+            seen.add(sym)
+            added += 1
+            if added >= cfg.rank_volume_size:
+                break
+    return seen | set(held)
 
 
 def stop_distance(entry, atr):

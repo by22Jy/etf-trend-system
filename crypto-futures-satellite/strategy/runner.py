@@ -500,7 +500,9 @@ class Runner:
             raise RuntimeError("; ".join(errors))
         if not self.info:
             self.info = {row["symbol"]: row for row in self.api.symbols()}
-        eligible = engine.universe(self.info.values(), self.api.tickers(), held, self.cfg)
+        tickers = self.api.tickers()
+        vol_map = {r["symbol"]: float(r.get("quoteVolume") or 0.0) for r in tickers if "symbol" in r}
+        eligible = engine.universe(self.info.values(), tickers, held, self.cfg, now_ms=self.now)
         candidates = []
         for symbol in sorted(eligible - held - self.closed):
             ind = engine.indicators(self.api.bars(symbol, self.now), self.now, bar)
@@ -509,11 +511,11 @@ class Runner:
             signal = engine.entry_signal(ind, *self.book(symbol), float(self.premiums[symbol]["lastFundingRate"]))
             if signal is not None:
                 direction, score = signal
-                candidates.append((-score, symbol, direction, ind))
+                candidates.append((-score, -vol_map.get(symbol, 0.0), symbol, direction, ind))
         # shortcut: failed entry consumes this bar; add per-symbol progress only if replay is needed.
         self.state["last_entry_scan_bar_ms"] = bar
         self.save()
-        for _, symbol, direction, ind in sorted(candidates):
+        for _, _, symbol, direction, ind in sorted(candidates):
             balance, equity, available = self.equity()
             if self._breaker(equity):
                 break
