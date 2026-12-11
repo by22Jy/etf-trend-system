@@ -1,14 +1,47 @@
-"""One H2 cycle per invocation; paper by default."""
+"""1H breakout + 15s polling daemon; paper by default."""
 import argparse
 from functools import partial
 import json
+from math import isfinite
+import signal
 import sys
+import threading
 from time import time_ns
 
 from exchange.binance_futures import BinanceFutures
 from notifier import send_card
 from settings import LIVE, PAPER, Settings
 from strategy.runner import Runner, Store, ack_skim
+
+
+def _run_loop(cfg, store, api, notify, mode, poll_seconds, force_notify, stop_event=None):
+    stop = stop_event if stop_event is not None else threading.Event()
+    registered = []
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum, _frame):
+            stop.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            registered.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, _handle_signal)
+    first = True
+    try:
+        while not stop.is_set():
+            try:
+                runner = Runner(cfg, store, api, notify)
+                runner.run(first and force_notify)
+                first = False
+                print(f"{mode}: equity {runner.state['last_equity']:.2f} USDT, positions {len(runner.positions)}",
+                      flush=True)
+            except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
+                print(f"{mode}: {exc}", file=sys.stderr, flush=True)
+                if notify:
+                    notify(f"H2 {mode} 巡检异常", str(exc), "red")
+            if stop.wait(poll_seconds):
+                break
+    finally:
+        for sig, prev in registered:
+            signal.signal(sig, prev)
 
 
 def main(argv=None):
@@ -18,6 +51,9 @@ def main(argv=None):
                         help="required for live orders; selects live state for ack-skim")
     parser.add_argument("--amount", type=float)
     parser.add_argument("--force-notify", action="store_true", help="send a summary even without trades")
+    parser.add_argument("--loop", action="store_true", help="run continuously as a polling daemon")
+    parser.add_argument("--poll-seconds", type=float, default=15.0,
+                        help="seconds between polling cycles in --loop mode (default: 15)")
     args = parser.parse_args(argv)
     if args.mode == "live" and not args.i_understand_real_money:
         parser.error("--mode live requires --i-understand-real-money")
@@ -27,6 +63,10 @@ def main(argv=None):
         parser.error("--amount is required for ack-skim and only valid there")
     if args.force_notify and args.mode not in ("paper", "live"):
         parser.error("--force-notify is only valid for paper or live")
+    if args.loop and args.mode not in ("paper", "live"):
+        parser.error("--loop is only valid for paper or live")
+    if not isfinite(args.poll_seconds) or args.poll_seconds <= 0:
+        parser.error("--poll-seconds must be a positive number")
     mode = LIVE if args.i_understand_real_money else PAPER
     notify = None
     try:
@@ -48,9 +88,12 @@ def main(argv=None):
                 if mode == LIVE and not (cfg.api_key and cfg.api_secret):
                     raise ValueError("configure FUTURES_BINANCE_API_KEY and FUTURES_BINANCE_API_SECRET first")
                 api = BinanceFutures(cfg.api_key, cfg.api_secret) if mode == LIVE else BinanceFutures()
-                runner = Runner(cfg, store, api, notify)
-                runner.run(args.force_notify)
-                print(f"{mode}: equity {runner.state['last_equity']:.2f} USDT, positions {len(runner.positions)}")
+                if args.loop:
+                    _run_loop(cfg, store, api, notify, mode, args.poll_seconds, args.force_notify)
+                else:
+                    runner = Runner(cfg, store, api, notify)
+                    runner.run(args.force_notify)
+                    print(f"{mode}: equity {runner.state['last_equity']:.2f} USDT, positions {len(runner.positions)}")
     except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
         print(f"{mode}: {exc}", file=sys.stderr)
         if notify and "H2 already running" not in str(exc):

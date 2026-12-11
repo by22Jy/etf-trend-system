@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --install-timer ) ]]; then
-  printf 'Usage: %s [--install-timer]\n' "$0" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --install-service && "$1" != --install-timer ) ]]; then
+  printf 'Usage: %s [--install-service]\n' "$0" >&2
   exit 2
 fi
 if (( EUID == 0 )); then
@@ -34,40 +34,35 @@ printf 'Paper environment ready. Python: %s\n' "$python"
 [[ $# -eq 1 ]] || exit 0
 
 unit=crypto-futures-paper
-calendar='*-*-* *:00/5:00 UTC'
-systemd-analyze calendar "$calendar" >/dev/null
 quote_unit() {
   local value="$1"
   value="${value//\\/\\\\}"
   value="${value//\"/\\\"}"
   printf '%s' "${value//%/%%}"
 }
+if systemctl list-unit-files --no-legend "$unit.timer" 2>/dev/null | grep -q "$unit.timer" || [[ -e "/etc/systemd/system/$unit.timer" ]]; then
+  sudo systemctl disable --now "$unit.timer" || true
+  sudo rm -f "/etc/systemd/system/$unit.timer"
+fi
 sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<EOF
 [Unit]
-Description=H2 USD-M futures satellite (PAPER_ONLY)
+Description=H2 USD-M futures satellite 1H/15s daemon (PAPER_ONLY)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=oneshot
+Type=simple
 User=$(id -un)
 UMask=0077
 WorkingDirectory=$(quote_unit "$base")
-ExecStart="$(quote_unit "$python")" live_bot.py --mode paper
-TimeoutStartSec=270
-EOF
-sudo tee "/etc/systemd/system/$unit.timer" >/dev/null <<EOF
-[Unit]
-Description=Run H2 futures paper every five minutes
-
-[Timer]
-OnCalendar=$calendar
-AccuracySec=15s
-Persistent=false
+ExecStart="$(quote_unit "$python")" live_bot.py --mode paper --loop --poll-seconds 15
+Restart=always
+RestartSec=10
 
 [Install]
-WantedBy=timers.target
+WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload
-sudo systemctl enable --now "$unit.timer"
-systemctl list-timers --no-pager "$unit.timer"
+sudo systemctl enable "$unit.service"
+sudo systemctl restart "$unit.service"
+systemctl status --no-pager "$unit.service"

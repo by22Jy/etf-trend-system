@@ -1,10 +1,12 @@
 """Two-speed runner, durable execution state and audit."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import logging
 from math import isclose, isfinite
 import os
 from tempfile import NamedTemporaryFile
@@ -14,9 +16,10 @@ from exchange.binance_futures import BinanceError, market_quantity, stop_trigger
 from settings import LIVE, PAPER
 from strategy import engine
 
-SCHEMA = "h2-futures/v1"
+SCHEMA = "futures-1h/v1"
 FIELDS = ("id", "time_ms", "mode", "event", "symbol", "direction", "quantity", "price",
           "cash_delta", "reason", "order_ref")
+log = logging.getLogger(__name__)
 
 
 class Store:
@@ -479,6 +482,12 @@ class Runner:
             self.trade("ENTRY", symbol, pos, entry, "DONCHIAN_10D_BREAKOUT", -cost)
             self.save()
 
+    def _fetch_indicators(self, symbol, bar):
+        rows_1h = self.api.bars(symbol, self.now, interval="1h", limit=260)
+        rows_4h = self.api.bars(symbol, self.now, interval="4h", limit=100)
+        rows_1d = self.api.bars(symbol, self.now, interval="1d", limit=99)
+        return engine.indicators(rows_1h, rows_4h, rows_1d, self.now, bar)
+
     def _scan(self):
         bar = engine.latest_closed_open(self.now)
         if self.state["last_entry_scan_bar_ms"] == bar:
@@ -487,9 +496,9 @@ class Runner:
         errors = []
         for symbol in sorted(held):
             try:
-                ind = engine.indicators(self.api.bars(symbol, self.now), self.now, bar)
+                ind = self._fetch_indicators(symbol, bar)
                 if ind is None:
-                    raise RuntimeError("current closed 4H kline unavailable")
+                    raise RuntimeError("current closed 1H kline unavailable")
                 pos = self.positions[symbol]
                 pos["atr"] = ind.atr14_4h
                 if engine.donchian_exit(ind, pos["direction"]):
@@ -503,15 +512,32 @@ class Runner:
         tickers = self.api.tickers()
         vol_map = {r["symbol"]: float(r.get("quoteVolume") or 0.0) for r in tickers if "symbol" in r}
         eligible = engine.universe(self.info.values(), tickers, held, self.cfg, now_ms=self.now)
+        scan_symbols = sorted(eligible - held - self.closed)
         candidates = []
-        for symbol in sorted(eligible - held - self.closed):
-            ind = engine.indicators(self.api.bars(symbol, self.now), self.now, bar)
-            if ind is None or symbol not in self.books or symbol not in self.premiums:
-                continue
-            signal = engine.entry_signal(ind, *self.book(symbol), float(self.premiums[symbol]["lastFundingRate"]))
-            if signal is not None:
-                direction, score = signal
-                candidates.append((-score, -vol_map.get(symbol, 0.0), symbol, direction, ind))
+        if scan_symbols:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = {pool.submit(self._fetch_indicators, symbol, bar): symbol for symbol in scan_symbols}
+                for future in as_completed(futures):
+                    symbol = futures[future]
+                    try:
+                        ind = future.result()
+                    except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
+                        log.warning("kline fetch failed for %s: %s", symbol, exc)
+                        continue
+                    if ind is None or symbol not in self.books or symbol not in self.premiums:
+                        continue
+                    try:
+                        signal = engine.entry_signal(
+                            ind, *self.book(symbol),
+                            float(self.premiums[symbol]["lastFundingRate"]),
+                            slippage=self.cfg.slippage,
+                        )
+                    except (KeyError, TypeError, ValueError) as exc:
+                        log.warning("signal evaluation failed for %s: %s", symbol, exc)
+                        continue
+                    if signal is not None:
+                        direction, score = signal
+                        candidates.append((-score, -vol_map.get(symbol, 0.0), symbol, direction, ind))
         # shortcut: failed entry consumes this bar; add per-symbol progress only if replay is needed.
         self.state["last_entry_scan_bar_ms"] = bar
         self.save()
@@ -547,6 +573,8 @@ class Runner:
                 self.save()
 
     def run(self, force_notify=False):
+        self.closed = set()
+        self.messages = []
         self.now = self.api.server_time()
         if self.live:
             self.api.require_account_mode()

@@ -1,8 +1,10 @@
-"""Pure H2 indicators, signals and risk sizing."""
+"""Pure 1H breakout indicators, signals and risk sizing."""
 from dataclasses import dataclass
 from math import floor, isfinite
 
-BAR_MS = 4 * 60 * 60 * 1000
+BAR_MS = 60 * 60 * 1000
+FOUR_HOUR_MS = 4 * BAR_MS
+DAY_MS = 24 * BAR_MS
 
 
 def latest_closed_open(now_ms):
@@ -12,43 +14,82 @@ def latest_closed_open(now_ms):
 @dataclass(frozen=True)
 class Indicators:
     close: float
-    prior_high_60: float
-    prior_low_60: float
-    exit_high_30: float
-    exit_low_30: float
+    prior_high_240: float
+    prior_low_240: float
+    exit_high_120: float
+    exit_low_120: float
     ema20_4h: float
     atr14_4h: float
-    vol_ratio_4h: float
+    ema50_1d: float
+    vol_ratio_1h: float
 
 
-def indicators(rows, now_ms, bar_ms):
-    bars = sorted((k for k in rows if int(k[6]) < now_ms and int(k[0]) <= bar_ms),
-                  key=lambda k: int(k[0]))
-    if not bars or int(bars[-1][0]) != bar_ms:
+def _closed_contiguous(rows, now_ms, step, min_len, max_open_ms=None):
+    bars = sorted(
+        (k for k in rows if int(k[6]) < now_ms and (max_open_ms is None or int(k[0]) <= max_open_ms)),
+        key=lambda k: int(k[0]),
+    )
+    if not bars:
         return None
-    # Start at the latest contiguous segment; never bridge a missing 4H bar.
+    if max_open_ms is not None and int(bars[-1][0]) != max_open_ms:
+        return None
+    # Start at the latest contiguous segment; never bridge a missing bar.
     start = len(bars) - 1
-    while start and int(bars[start][0]) - int(bars[start - 1][0]) == BAR_MS:
+    while start and int(bars[start][0]) - int(bars[start - 1][0]) == step:
         start -= 1
-    if len(bars) - start < 61:
+    if len(bars) - start < min_len:
         return None
     highs, lows, closes, volumes = zip(*(tuple(float(k[i]) for i in (2, 3, 4, 5))
                                          for k in bars[start:]))
     if any(not all(map(isfinite, (h, l, c, v))) or not (0 < l <= c <= h and v >= 0)
            for h, l, c, v in zip(highs, lows, closes, volumes)):
         raise ValueError("invalid closed kline")
-    ema = sum(closes[:20]) / 20
-    for close in closes[20:]:
-        ema += (close - ema) * (2 / 21)
-    trs = [highs[0] - lows[0]] + [max(h - l, abs(h - prev), abs(l - prev))
-                                   for h, l, prev in zip(highs[1:], lows[1:], closes)]
-    atr = sum(trs[:14]) / 14
+    return highs, lows, closes, volumes
+
+
+def _ema(closes, period):
+    ema = sum(closes[:period]) / period
+    alpha = 2 / (period + 1)
+    for close in closes[period:]:
+        ema += (close - ema) * alpha
+    return ema
+
+
+def indicators(rows_1h, rows_4h, rows_1d, now_ms, bar_ms):
+    seg_1h = _closed_contiguous(rows_1h, now_ms, BAR_MS, 241, max_open_ms=bar_ms)
+    if seg_1h is None:
+        return None
+    seg_4h = _closed_contiguous(rows_4h, now_ms, FOUR_HOUR_MS, 20)
+    if seg_4h is None:
+        return None
+    seg_1d = _closed_contiguous(rows_1d, now_ms, DAY_MS, 50)
+    if seg_1d is None:
+        return None
+
+    highs_1h, lows_1h, closes_1h, volumes_1h = seg_1h
+    highs_4h, lows_4h, closes_4h, _ = seg_4h
+    _, _, closes_1d, _ = seg_1d
+
+    ema20_4h = _ema(closes_4h, 20)
+    trs = [highs_4h[0] - lows_4h[0]] + [max(h - l, abs(h - prev), abs(l - prev))
+                                        for h, l, prev in zip(highs_4h[1:], lows_4h[1:], closes_4h)]
+    atr14_4h = sum(trs[:14]) / 14
     for tr in trs[14:]:
-        atr += (tr - atr) / 14
-    mean_vol = sum(volumes[-21:-1]) / 20
-    return Indicators(closes[-1], max(highs[-61:-1]), min(lows[-61:-1]),
-                      max(highs[-31:-1]), min(lows[-31:-1]), ema, atr,
-                      volumes[-1] / mean_vol if mean_vol else 0.0)
+        atr14_4h += (tr - atr14_4h) / 14
+    ema50_1d = _ema(closes_1d, 50)
+
+    mean_vol = sum(volumes_1h[-21:-1]) / 20
+    return Indicators(
+        close=closes_1h[-1],
+        prior_high_240=max(highs_1h[-241:-1]),
+        prior_low_240=min(lows_1h[-241:-1]),
+        exit_high_120=max(highs_1h[-121:-1]),
+        exit_low_120=min(lows_1h[-121:-1]),
+        ema20_4h=ema20_4h,
+        atr14_4h=atr14_4h,
+        ema50_1d=ema50_1d,
+        vol_ratio_1h=volumes_1h[-1] / mean_vol if mean_vol else 0.0,
+    )
 
 
 def universe(info, tickers, held, cfg, now_ms=None):
@@ -96,20 +137,21 @@ def stop_distance(entry, atr):
     return max(2.5 * atr, 0.04 * entry)
 
 
-def entry_signal(ind, bid, ask, funding):
-    if not all(map(isfinite, (bid, ask, funding))) or not 0 < bid <= ask:
+def entry_signal(ind, bid, ask, funding, slippage=0.0005):
+    if not all(map(isfinite, (bid, ask, funding, slippage))) or not 0 < bid <= ask:
         return None
     if (ask - bid) / ((bid + ask) / 2) > 0.0025:
         return None
-    if ind.close > ind.prior_high_60 and min(ind.close, bid) > ind.ema20_4h:
+    if min(ind.close, bid) > max(ind.prior_high_240, ind.ema20_4h, ind.ema50_1d):
         direction = 1
-    elif ind.close < ind.prior_low_60 and max(ind.close, ask) < ind.ema20_4h:
+    elif max(ind.close, ask) < min(ind.prior_low_240, ind.ema20_4h, ind.ema50_1d):
         direction = -1
     else:
         return None
-    if direction * funding > 0.0005:
+    fill = market_fill(bid, ask, direction, slippage)
+    if abs(fill - ind.close) > 0.75 * ind.atr14_4h:
         return None
-    return direction, -direction * funding * 10000 + ind.vol_ratio_4h
+    return direction, -direction * funding * 10000 + ind.vol_ratio_1h
 
 
 def market_fill(bid, ask, direction, slippage):
@@ -117,7 +159,7 @@ def market_fill(bid, ask, direction, slippage):
 
 
 def donchian_exit(ind, direction):
-    return ind.close < ind.exit_low_30 if direction == 1 else ind.close > ind.exit_high_30
+    return ind.close < ind.exit_low_120 if direction == 1 else ind.close > ind.exit_high_120
 
 
 def trailing_stop(pos, mark, cfg):

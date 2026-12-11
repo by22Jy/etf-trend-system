@@ -99,9 +99,9 @@ class BinanceFutures:
     def books(self):
         return self._request("GET", "/fapi/v1/ticker/bookTicker")
 
-    def bars(self, symbol, now_ms):
-        return self._request("GET", "/fapi/v1/klines", symbol=symbol, interval="4h",
-                             endTime=now_ms - 1, limit=150)
+    def bars(self, symbol, now_ms, interval="1h", limit=260):
+        return self._request("GET", "/fapi/v1/klines", symbol=symbol, interval=interval,
+                             endTime=now_ms - 1, limit=limit)
 
     def funding(self, symbol, start, end):
         while start <= end:

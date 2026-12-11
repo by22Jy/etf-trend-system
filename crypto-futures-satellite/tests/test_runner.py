@@ -5,23 +5,24 @@ from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from exchange.binance_futures import BinanceError, BinanceFutures
-from live_bot import main
+from live_bot import _run_loop, main
 from notifier import HOSTS, send_card
 from settings import LIVE, PAPER, Settings
 from strategy import engine
-from strategy.runner import Runner, Store, ack_skim
-from tests.test_engine import B, META, bars
+from strategy.runner import Runner, SCHEMA, Store, ack_skim
+from tests.test_engine import B, BD, META, bars_1d, bars_1h, bars_4h
 
 S = META["symbol"]
 
 
 class FakeAPI:
     def __init__(self):
-        self.now = 61 * B
+        self.now = 60 * BD + B
         self.calls = []
         self.mark = 105
         self.bid, self.ask = 105, 105.1
@@ -35,6 +36,7 @@ class FakeAPI:
         self.other = {}
         self.regular_orders = {}
         self.closed_algo = {}
+        self.fail_bars = set()
 
     def server_time(self):
         return self.now
@@ -51,9 +53,17 @@ class FakeAPI:
     def tickers(self):
         return [dict(symbol=m["symbol"], quoteVolume="70000000") for m in self.symbols()]
 
-    def bars(self, symbol, now):
-        self.calls.append(("bars", symbol, now))
-        return bars(engine.latest_closed_open(now), close=self.close)
+    def bars(self, symbol, now, interval="1h", limit=260):
+        self.calls.append(("bars", symbol, now, interval, limit))
+        if symbol in self.fail_bars:
+            raise BinanceError("GET", "/fapi/v1/klines", -1001, uncertain=True)
+        if interval == "1h":
+            return bars_1h(engine.latest_closed_open(now), close=self.close)
+        if interval == "4h":
+            return bars_4h(now)
+        if interval == "1d":
+            return bars_1d(now)
+        raise ValueError(f"unexpected interval: {interval}")
 
     def funding(self, symbol, start, end):
         if self.funding_fail:
@@ -167,7 +177,8 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(state["positions"])
         self.assertEqual([r["reason"] for r in self.rows("paper_trades")],
                          ["DONCHIAN_10D_BREAKOUT", "HISTORIC_FUNDING_RATE", "STOP_LOSS"])
-        self.assertEqual(sum(1 for call in self.api.calls if call[0] == "bars"), 1)
+        bar_calls = [call for call in self.api.calls if call[0] == "bars"]
+        self.assertEqual([(c[3], c[4]) for c in bar_calls], [("1h", 260), ("4h", 100), ("1d", 99)])
         self.assertFalse(any(c[0] in ("market", "isolate", "account_mode") for c in self.api.calls))
 
     def test_funding_outage_does_not_block_stop_and_is_replayed(self):
@@ -212,6 +223,14 @@ class RunnerTests(unittest.TestCase):
         self.run_cycle()
         self.assertEqual([r["symbol"] for r in self.rows("paper_trades")], [other, S])
 
+    def test_scan_single_symbol_failure_does_not_abort_other_candidates(self):
+        bad = "BADUSDT"
+        self.api.other[bad] = (dict(META, symbol=bad), dict(symbol=bad, markPrice=105, lastFundingRate=0),
+                               dict(symbol=bad, bidPrice=105, askPrice=105.1))
+        self.api.fail_bars.add(bad)
+        state = self.run_cycle()
+        self.assertEqual(set(state["positions"]), {S})
+
     def test_daily_breaker_flattens_and_stays_latched_until_utc_rollover(self):
         self.run_cycle()
         store = Store(self.cfg, PAPER)
@@ -227,14 +246,14 @@ class RunnerTests(unittest.TestCase):
         store.save(state)
         self.api.now += B
         self.assertTrue(self.run_cycle()["breaker"])
-        self.api.now = (self.api.now // (6 * B) + 1) * 6 * B
+        self.api.now = (self.api.now // BD + 1) * BD
         state = self.run_cycle()
         self.assertFalse(state["breaker"])
         self.assertEqual(state["day_start_equity"], 520)
         self.assertIn(S, state["positions"])
 
     def test_skim_reminder_retry_ack_and_audit(self):
-        self.api.funding_rate = .001
+        self.api.close = 100
         self.run_cycle()
         store = Store(self.cfg, PAPER)
         state = store.load()
@@ -262,6 +281,8 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "already running"), live.lock():
                 self.fail("exclusive lock must deny the second worker")
         p_state = self.run_cycle(PAPER)
+        self.assertEqual(p_state["schema"], SCHEMA)
+        self.assertEqual(SCHEMA, "futures-1h/v1")
         self.assertEqual(self.run_cycle(LIVE)["mode"], LIVE)
         self.assertEqual(self.rows("live_trades")[0]["mode"], LIVE)
         self.assertEqual(self.rows("paper_trades")[0]["mode"], PAPER)
@@ -406,6 +427,27 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(main(["--mode", "live", "--i-understand-real-money", "--force-notify"]), 0)
             factory.assert_called_with("fake", "test")
 
+    def test_cli_loop_polls_recovers_from_error_and_stops_cleanly(self):
+        store = Store(self.cfg, PAPER)
+        stop_event = threading.Event()
+        calls = 0
+
+        def flaky_server_time():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise BinanceError("GET", "/fapi/v1/time", uncertain=True)
+            if calls >= 3:
+                stop_event.set()
+            return self.api.now
+
+        with patch.object(self.api, "server_time", side_effect=flaky_server_time):
+            with store.lock(), contextlib.redirect_stdout(StringIO()), contextlib.redirect_stderr(StringIO()):
+                _run_loop(self.cfg, store, self.api, self.notify, PAPER, 0.001, False, stop_event=stop_event)
+        self.assertEqual(calls, 3)
+        self.assertIn(S, store.load()["positions"])
+        self.assertTrue(any("巡检异常" in c.args[0] for c in self.notify.call_args_list))
+
     def test_audit_replay_is_idempotent(self):
         self.run_cycle()
         store = Store(self.cfg, PAPER)
@@ -438,6 +480,14 @@ class TransportTests(unittest.TestCase):
         api.market(S, -1, 1e-7, "h2-close", reduce_only=True)
         params = session.request.call_args.kwargs["params"]
         self.assertEqual((params["reduceOnly"], params["quantity"]), ("true", "0.0000001"))
+
+    def test_bars_passes_interval_and_limit(self):
+        session = Mock()
+        session.request.return_value = Mock(status_code=200, **{"json.return_value": []})
+        api = BinanceFutures(session=session)
+        api.bars(S, 123456, interval="1d", limit=99)
+        params = session.request.call_args.kwargs["params"]
+        self.assertEqual(params, dict(symbol=S, interval="1d", endTime=123455, limit=99))
 
     def test_transport_uncertain_does_not_expose_signed_url(self):
         import requests
