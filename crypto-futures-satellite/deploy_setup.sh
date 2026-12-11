@@ -52,7 +52,7 @@ Wants=network-online.target
 Type=oneshot
 User=$(id -un)
 UMask=0077
-WorkingDirectory="$(quote_unit "$base")"
+WorkingDirectory=$(quote_unit "$base")
 ExecStart="$(quote_unit "$python")" live_bot.py --mode paper
 TimeoutStartSec=270
 EOF
