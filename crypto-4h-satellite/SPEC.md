@@ -30,7 +30,7 @@ Use only closed UTC 4H candles (`close_time < now_ms`). Fetch up to 800 candles 
 2. **Exclusive file lock**: `common.store.acquire_account_lock()` prevents overlapping runs.
 3. **Deterministic `clientOrderId`**: `c4h_<bar_open_ms>_<SYM>_<B|S>` (<= 36 chars, alphanumeric + underscore) so retries never double-buy/double-sell; query existing order by `origClientOrderId` before submitting.
 4. **Spread circuit breaker**: skip buys and rebalance trims & alert if `(ask - bid) / mid > MAX_SPREAD_PCT` (default `0.003` = 0.3%); full exits allow up to `EXIT_MAX_SPREAD_PCT` (default `0.015` = 1.5%) so crash-time stops are not blocked while still rejecting corrupted quotes.
-5. **IOC Limit execution**: Buy at `ask * (1 + LIMIT_SLIPPAGE_PCT)` (`0.002`), Sell at `bid * (1 - LIMIT_SLIPPAGE_PCT)` (`0.002`), rounded strictly to exchange `tickSize` and `stepSize`, respecting `MIN_NOTIONAL` / `NOTIONAL` filter.
+5. **IOC Limit execution**: Buy at `ask * (1 + LIMIT_SLIPPAGE_PCT)` (`0.002`), rebalance trims at `bid * (1 - LIMIT_SLIPPAGE_PCT)` (`0.002`), and full exits at `bid * (1 - max(LIMIT_SLIPPAGE_PCT, EXIT_LIMIT_SLIPPAGE_PCT))` (`EXIT_LIMIT_SLIPPAGE_PCT` default `0.005` = 0.5%), rounded strictly to exchange `tickSize` and `stepSize`, respecting `MIN_NOTIONAL` / `NOTIONAL` filter.
 6. **Buy caps**: single buy `<= MAX_ORDER_USD` (default 150 USDT); total buys per cycle `<= MAX_TOTAL_ORDER_USD` (default 500 USDT). Neither cap applies to exits or trims.
 7. **Simple Earn**: If the sub-account lacks access, `probe_simple_earn_usdt()` returns `{"supported": False, "reason": ...}` and trades continue using spot USDT only.
 

@@ -92,6 +92,7 @@ class Settings:
     max_spread_pct: float = 0.003
     exit_max_spread_pct: float = 0.015
     limit_slippage_pct: float = 0.002
+    exit_limit_slippage_pct: float = 0.005
     cash_reserve_pct: float = 0.005
 
     skim_initial_hwm_usd: float = 400.0
@@ -144,6 +145,7 @@ def load_settings(env_path: Optional[Path] = None) -> Settings:
         max_spread_pct=_as_float(_get_env("MAX_SPREAD_PCT", fenv, ""), 0.003),
         exit_max_spread_pct=_as_float(_get_env("EXIT_MAX_SPREAD_PCT", fenv, ""), 0.015),
         limit_slippage_pct=_as_float(_get_env("LIMIT_SLIPPAGE_PCT", fenv, ""), 0.002),
+        exit_limit_slippage_pct=_as_float(_get_env("EXIT_LIMIT_SLIPPAGE_PCT", fenv, ""), 0.005),
         cash_reserve_pct=_as_float(_get_env("CASH_RESERVE_PCT", fenv, ""), 0.005),
         skim_initial_hwm_usd=_as_float(_get_env("SKIM_INITIAL_HWM_USD", fenv, ""), 400.0),
         skim_trigger_pct=_as_float(_get_env("SKIM_TRIGGER_PCT", fenv, ""), 0.30),

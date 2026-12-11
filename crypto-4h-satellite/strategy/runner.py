@@ -154,7 +154,11 @@ def _terms(side, size, book, market, settings, *, is_exit=False):
         return None, None, "SYMBOL_NOT_TRADING"
     if _spread_too_wide(book, settings, is_exit=is_exit):
         return None, None, f"SPREAD_TOO_WIDE ({book['spread_pct']:.4%})"
-    slip = decimal(settings.limit_slippage_pct)
+    slip = (
+        max(decimal(settings.limit_slippage_pct), decimal(settings.exit_limit_slippage_pct))
+        if is_exit
+        else decimal(settings.limit_slippage_pct)
+    )
     raw = decimal(book["ask"]) * (1 + slip) if side == "BUY" else decimal(book["bid"]) * (1 - slip)
     price = round_price_to_tick(raw, market["tick_size"], side)
     if price <= ZERO:

@@ -1,4 +1,5 @@
 import csv
+import os
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -15,7 +16,7 @@ import live_bot
 from common.store import acquire_account_lock, atomic_write_json, read_json_safe
 from exchange.binance_spot import BinanceApiError, BinanceSpotClient, build_client_order_id
 from notifier import send_webhook
-from settings import BAR_MS, SYMBOLS, Settings
+from settings import BAR_MS, SYMBOLS, Settings, load_settings
 from strategy import runner
 from tests.test_strategy import kline
 
@@ -113,13 +114,13 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(operations, [
             call.get_account_balances(),
             call.get_order_by_client_id(ETH, eth_id),
-            call.place_ioc_limit_order(ETH, "SELL", D("2.65"), D("99.80"), eth_id),
+            call.place_ioc_limit_order(ETH, "SELL", D("2.65"), D("99.50"), eth_id),
             call.get_account_balances(),
             call.get_order_by_client_id(SOL, sol_id),
             call.place_ioc_limit_order(SOL, "BUY", D("0.60"), D("100.25"), sol_id),
             call.get_account_balances(),
         ])
-        self.assertGreater(D("2.65") * D("99.80"), self.settings.max_order_usd)
+        self.assertGreater(D("2.65") * D("99.50"), self.settings.max_order_usd)
         self.assertEqual([r["executed_qty"] for r in read_rows(self.audit)], ["1", ""])
         self.client.probe_simple_earn_usdt.assert_not_called()
         self.assert_no_earn_writes()
@@ -275,6 +276,64 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result2["actions"][0]["status"], "BLOCKED")
         self.assertIn("SPREAD_TOO_WIDE", result2["actions"][0]["detail"])
         self.client.place_ioc_limit_order.assert_not_called()
+
+    def test_exit_sell_uses_exit_limit_slippage_while_trim_and_buy_keep_default(self):
+        book = {"bid": 100.0, "ask": 100.0, "mid": 100.0, "spread_pct": 0.0}
+        self.client.get_book_ticker.return_value = book
+        # 实盘周期：ETH 清仓（DONCHIAN_21_LOW）按 0.5% 报价 99.50，SOL 常规减仓按 0.2% 报价 99.80，BNB 买入按 0.2% 报价 100.20
+        self.candles(ETHUSDT=90, SOLUSDT=110, BNBUSDT=110)
+        self.client.get_account_balances.side_effect = [
+            balances(100, ETH=1, SOL=2),
+            balances(300, SOL=1),
+            balances(200, SOL=1, BNB=1),
+        ]
+        result = self.cycle()
+        by_sym = {r["symbol"]: r for r in result["actions"]}
+        self.assertEqual(by_sym[ETH]["reason"], "DONCHIAN_21_LOW")
+        self.assertEqual(by_sym[SOL]["reason"], "REBALANCE_TRIM")
+        self.assertEqual(by_sym[BNB]["reason"], "DONCHIAN_42_HIGH_MA120")
+        self.assertEqual(self.client.place_ioc_limit_order.call_args_list, [
+            call(ETH, "SELL", D("1.00"), D("99.50"), build_client_order_id(BAR, ETH, "SELL")),
+            call(SOL, "SELL", D("1.05"), D("99.80"), build_client_order_id(BAR, SOL, "SELL")),
+            call(BNB, "BUY", D("1.00"), D("100.20"), build_client_order_id(BAR, BNB, "BUY")),
+        ])
+
+        # 验证 ATR_TRAILING_STOP 与 TREND_SPEED_ZERO 同样按 0.5% 报价 99.50
+        for reason in ("ATR_TRAILING_STOP", "TREND_SPEED_ZERO"):
+            with self.subTest(reason=reason):
+                self.state.unlink()
+                self.client.place_ioc_limit_order.reset_mock()
+                self.client.get_account_balances.side_effect = None
+                self.client.get_account_balances.return_value = balances(100, ETH=1)
+                atomic_write_json(self.state, {"pending_cycle": {
+                    "bar_open_ms": BAR, "sells": [(ETH, "1", reason)], "candidates": [], "peaks": {}, "attempted": [],
+                }})
+                self.cycle()
+                self.client.place_ioc_limit_order.assert_called_once_with(
+                    ETH, "SELL", D("1.00"), D("99.50"), build_client_order_id(BAR, ETH, "SELL"),
+                )
+
+    def test_settings_exit_limit_slippage_override_and_floor(self):
+        env_file = self.state.parent / ".env"
+        env_file.write_text("LIMIT_SLIPPAGE_PCT=0.002\nEXIT_LIMIT_SLIPPAGE_PCT=0.008\n", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = load_settings(env_file)
+        self.assertEqual(cfg.exit_limit_slippage_pct, 0.008)
+        book = {"bid": 100.0, "ask": 100.0, "mid": 100.0, "spread_pct": 0.0}
+        price_exit, _, blocked_exit = runner._terms("SELL", D("1"), book, MARKET, cfg, is_exit=True)
+        price_trim, _, blocked_trim = runner._terms("SELL", D("1"), book, MARKET, cfg, is_exit=False)
+        price_buy, _, blocked_buy = runner._terms("BUY", D("100"), book, MARKET, cfg, is_exit=False)
+        self.assertEqual((blocked_exit, blocked_trim, blocked_buy), ("", "", ""))
+        self.assertEqual(price_exit, D("99.20"))
+        self.assertEqual(price_trim, D("99.80"))
+        self.assertEqual(price_buy, D("100.20"))
+
+        # 环境变量覆盖 .env；若 exit_limit_slippage_pct 小于 limit_slippage_pct，取较大值
+        with patch.dict(os.environ, {"EXIT_LIMIT_SLIPPAGE_PCT": "0.001"}, clear=True):
+            cfg_env = load_settings(env_file)
+        self.assertEqual(cfg_env.exit_limit_slippage_pct, 0.001)
+        price_floor, _, _ = runner._terms("SELL", D("1"), book, MARKET, cfg_env, is_exit=True)
+        self.assertEqual(price_floor, D("99.80"))
 
     def test_enabled_earn_degrades_to_spot_when_subaccount_unsupported(self):
         self.settings = replace(self.settings, enable_simple_earn=True)
