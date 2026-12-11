@@ -140,14 +140,19 @@ def _apply_order_fill(client, path, ledger, symbol, cid, side, order):
     return ledger, net_quote
 
 
-def _spread_too_wide(book, settings):
-    return decimal(book["spread_pct"]) > decimal(settings.max_spread_pct)
+def _spread_too_wide(book, settings, *, is_exit=False):
+    limit = (
+        max(decimal(settings.max_spread_pct), decimal(settings.exit_max_spread_pct))
+        if is_exit
+        else decimal(settings.max_spread_pct)
+    )
+    return decimal(book["spread_pct"]) > limit
 
 
-def _terms(side, size, book, market, settings):
+def _terms(side, size, book, market, settings, *, is_exit=False):
     if market["status"] != "TRADING":
         return None, None, "SYMBOL_NOT_TRADING"
-    if _spread_too_wide(book, settings):
+    if _spread_too_wide(book, settings, is_exit=is_exit):
         return None, None, f"SPREAD_TOO_WIDE ({book['spread_pct']:.4%})"
     slip = decimal(settings.limit_slippage_pct)
     raw = decimal(book["ask"]) * (1 + slip) if side == "BUY" else decimal(book["bid"]) * (1 - slip)
@@ -315,7 +320,8 @@ def _execute_cycle(client, settings, live, state_path, force_notify, bars, bar_m
                 reserve = max(ZERO, decimal(settings.cash_reserve_pct))
                 spendable = decimal(ledger["satellite_cash_usd"]) * (1 - reserve)
                 size = min(size, spendable, free_quote)
-            price, qty, blocked = _terms(side, size, books[symbol], filters[symbol], settings)
+            is_exit = side == "SELL" and reason != "REBALANCE_TRIM"
+            price, qty, blocked = _terms(side, size, books[symbol], filters[symbol], settings, is_exit=is_exit)
             row.update(price=price, quantity=qty)
             if blocked or not live:
                 record(**row, status="BLOCKED" if blocked else "DRY_RUN", detail=blocked)

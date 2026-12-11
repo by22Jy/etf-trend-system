@@ -55,7 +55,8 @@ REBALANCE_DRIFT_THRESHOLD: float = 0.05  # 每月首个评估周五偏离 > 5% �
 
 # 6 道安全护栏硬性阈值
 PROBE_SPREAD_WARN_PCT: float = 0.002     # probe_binance.py 点差 > 0.2% 标红警告
-EXEC_SPREAD_BLOCK_PCT: float = 0.003     # live_bot.py 点差 > 0.3% 暂停下单并告警
+EXEC_SPREAD_BLOCK_PCT: float = 0.003     # live_bot.py 买入/调仓减仓点差 > 0.3% 暂停下单并告警
+EXEC_EXIT_SPREAD_BLOCK_PCT: float = 0.015  # live_bot.py 止损/清仓放宽至 1.5%（防极端行情锁死逃生门，仅防异常坏报价）
 LIMIT_BUY_SLIPPAGE: float = 0.002        # 限价买入 = 卖一价 × 1.002
 LIMIT_SELL_SLIPPAGE: float = 0.002       # 限价卖出 = 买一价 × 0.998
 BUY_FEE_RESERVE_RATIO: float = 0.005     # 买入前预留 0.5% 资金缓冲（覆盖手续费 + 限价上浮）

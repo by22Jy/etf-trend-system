@@ -90,6 +90,7 @@ class Settings:
     max_order_usd: float = 150.0
     max_total_order_usd: float = 500.0
     max_spread_pct: float = 0.003
+    exit_max_spread_pct: float = 0.015
     limit_slippage_pct: float = 0.002
     cash_reserve_pct: float = 0.005
 
@@ -141,6 +142,7 @@ def load_settings(env_path: Optional[Path] = None) -> Settings:
         max_order_usd=_as_float(_get_env("MAX_ORDER_USD", fenv, ""), 150.0),
         max_total_order_usd=_as_float(_get_env("MAX_TOTAL_ORDER_USD", fenv, ""), 500.0),
         max_spread_pct=_as_float(_get_env("MAX_SPREAD_PCT", fenv, ""), 0.003),
+        exit_max_spread_pct=_as_float(_get_env("EXIT_MAX_SPREAD_PCT", fenv, ""), 0.015),
         limit_slippage_pct=_as_float(_get_env("LIMIT_SLIPPAGE_PCT", fenv, ""), 0.002),
         cash_reserve_pct=_as_float(_get_env("CASH_RESERVE_PCT", fenv, ""), 0.005),
         skim_initial_hwm_usd=_as_float(_get_env("SKIM_INITIAL_HWM_USD", fenv, ""), 400.0),

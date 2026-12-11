@@ -15,7 +15,7 @@ from binance_client import BinanceAPIError, BinanceStocksClient, align_quantity_
 from common.shared_ledger import get_satellite_reserved_cash
 from common.store import ET_TZ, LOCAL_TZ
 from common.wallet import get_other_whitelist_cash as _get_other_whitelist_cash, get_trading_usdc as _get_trading_usdc
-from settings import BUY_FEE_RESERVE_RATIO, DUST_POSITION_USD, EXEC_SPREAD_BLOCK_PCT, LIMIT_BUY_SLIPPAGE, LIMIT_SELL_SLIPPAGE, MAX_SELL_CHUNKS, REBALANCE_DRIFT_THRESHOLD, RuntimeSettings, get_pool_names, get_pool_symbols
+from settings import BUY_FEE_RESERVE_RATIO, DUST_POSITION_USD, EXEC_EXIT_SPREAD_BLOCK_PCT, EXEC_SPREAD_BLOCK_PCT, LIMIT_BUY_SLIPPAGE, LIMIT_SELL_SLIPPAGE, MAX_SELL_CHUNKS, REBALANCE_DRIFT_THRESHOLD, RuntimeSettings, get_pool_names, get_pool_symbols
 from . import BOLD, CYAN, GREEN, RED, RESET, YELLOW, EquityContext
 from .market_hours import _is_symbol_in_cooldown, check_rth_window, get_et_week_key
 from .reconciler import (
@@ -411,7 +411,7 @@ def run_execute_mode(
     print(f"  [护栏1 常规交易时段锁] {'✅ ' + rth_msg if rth_ok else '❌ ' + rth_msg}")
     print(f"  [计划完整性与新鲜度]  {'✅ 通过' if (plan_valid_live and not plan_too_stale) else '❌ 降级/非周五/过期计划'}")
     print(f"  [护栏2 幂等与未决检查] ✅ 全局未决对账完成")
-    print(f"  [护栏3 限价与点差保护] 仅发 LIMIT (RTH/DAY)，点差>{EXEC_SPREAD_BLOCK_PCT*100:.1f}%熔断")
+    print(f"  [护栏3 限价与点差保护] 仅发 LIMIT (RTH/DAY)，买入/调仓>{EXEC_SPREAD_BLOCK_PCT*100:.1f}%熔断，清仓/止损放宽至>{EXEC_EXIT_SPREAD_BLOCK_PCT*100:.1f}%")
     print(f"  [护栏4 资金熔断上限]  单笔买入上限 ${settings.max_order_usd:,.2f} | 总买入上限 ${settings.max_total_order_usd:,.2f}")
 
     if is_live and not rth_ok:
@@ -574,7 +574,7 @@ def run_execute_mode(
             "**🛡️ 6 道安全护栏体检**：",
             f"• 护栏1 常规盘锁：{'✅ 通过' if rth_ok else '❌ 未通过'}（{rth_msg}）",
             f"• 护栏2 幂等对账：✅ 已完成全局对账 ｜ 计划有效：{'✅' if plan_valid_live else '❌ 降级/非周五'}",
-            f"• 护栏3 限价点差：仅 LIMIT (RTH/DAY)，点差 > `{EXEC_SPREAD_BLOCK_PCT*100:.1f}%` 熔断",
+            f"• 护栏3 限价点差：仅 LIMIT (RTH/DAY)，买入/调仓 > `{EXEC_SPREAD_BLOCK_PCT*100:.1f}%` 熔断，清仓/止损放宽至 > `{EXEC_EXIT_SPREAD_BLOCK_PCT*100:.1f}%`",
             f"• 护栏4 资金熔断：单笔买入上限 `${settings.max_order_usd:,.0f}` ｜ 总买入上限 `${settings.max_total_order_usd:,.0f}`",
             f"• 💰 活期自动吃息：`{'开启 (USDC001)' if settings.auto_earn_idle_usdc else '关闭'}`",
             "---",
@@ -680,8 +680,17 @@ def run_execute_mode(
             audit_summary_lines.append(f"• 🛑 **[SELL] {sym} 报价异常**：{exc}")
             return False, False, 0.0
 
-        if spread > EXEC_SPREAD_BLOCK_PCT:
-            msg = f"{sym} 买卖点差 {spread*100:.3f}% 超过 {EXEC_SPREAD_BLOCK_PCT*100:.1f}% 熔断线，暂停卖出！"
+        is_exit_sell = is_full_exit or is_stop_loss
+        sell_spread_limit = (
+            max(EXEC_SPREAD_BLOCK_PCT, EXEC_EXIT_SPREAD_BLOCK_PCT)
+            if is_exit_sell
+            else EXEC_SPREAD_BLOCK_PCT
+        )
+        if spread > sell_spread_limit:
+            msg = (
+                f"{sym} 买卖点差 {spread*100:.3f}% 超过 {sell_spread_limit*100:.1f}% "
+                f"{'清仓/止损极端保护线' if is_exit_sell else '熔断线'}，暂停卖出！"
+            )
             print(f"  {RED}🛑 [护栏3拦截] {msg}{RESET}")
             audit(
                 run_id, mode_tag, "GUARDRAIL_SPREAD", "BLOCKED", msg,
@@ -689,9 +698,23 @@ def run_execute_mode(
             )
             audit_summary_lines.append(
                 f"• 🛑 **[SELL] {sym} 被护栏3拦截**：Bid=`${bid:.2f}` / Ask=`${ask:.2f}`，"
-                f"点差 **`{spread*100:.3f}%`** > `{EXEC_SPREAD_BLOCK_PCT*100:.1f}%`"
+                f"点差 **`{spread*100:.3f}%`** > `{sell_spread_limit*100:.1f}%`"
             )
             return False, False, 0.0
+        if is_exit_sell and spread > EXEC_SPREAD_BLOCK_PCT:
+            warn_msg = (
+                f"{sym} 清仓/止损遭遇宽点差 {spread*100:.3f}%（>{EXEC_SPREAD_BLOCK_PCT*100:.1f}% "
+                f"且 ≤{sell_spread_limit*100:.1f}%），按逃生优先原则放行卖出！"
+            )
+            print(f"  {YELLOW}⚠️ [护栏3宽点差放行] {warn_msg}{RESET}")
+            audit(
+                run_id, mode_tag, "GUARDRAIL_SPREAD_EXIT_ALLOW", "WARNING", warn_msg,
+                symbol=sym, side="SELL", spread_pct=f"{spread*100:.3f}%",
+            )
+            audit_summary_lines.append(
+                f"• ⚠️ **[SELL] {sym} 宽点差放行清仓/止损**：Bid=`${bid:.2f}` / Ask=`${ask:.2f}`，"
+                f"点差 **`{spread*100:.3f}%`**（放宽上限 `{sell_spread_limit*100:.1f}%`）"
+            )
 
         limit_px_str = format_limit_price(bid * Decimal(str(1.0 - LIMIT_SELL_SLIPPAGE)), "SELL")
         limit_px = Decimal(limit_px_str)

@@ -250,6 +250,32 @@ class RunnerTests(unittest.TestCase):
         self.client.place_ioc_limit_order.assert_called_once_with(SOL, "BUY", D("0.55"), D("100.25"),
                                                                  build_client_order_id(BAR, SOL, "BUY"))
 
+    def test_exit_sell_allows_moderate_wide_spread_while_trim_and_extreme_spread_block(self):
+        # 0.8% 点差（>0.3% 且 <=1.5%）：清仓卖出放行，常规减仓 REBALANCE_TRIM 仍被拦
+        self.candles(BTCUSDT=90, SOLUSDT=110)
+        self.client.get_account_balances.return_value = balances(100, BTC=1, SOL=2)
+        self.client.get_book_ticker.side_effect = lambda sym: {
+            "bid": 100.0, "ask": 100.8, "mid": 100.4, "spread_pct": 0.008,
+        }
+        result = self.cycle()
+        by_sym = {r["symbol"]: r for r in result["actions"]}
+        self.assertEqual(by_sym[BTC]["status"], "FILLED")
+        self.assertEqual(by_sym[SOL]["status"], "BLOCKED")
+        self.assertIn("SPREAD_TOO_WIDE", by_sym[SOL]["detail"])
+
+        # 2.0% 极端点差（>1.5%）：清仓卖出亦被极端保护线拦截
+        self.state.unlink()
+        self.client.place_ioc_limit_order.reset_mock()
+        self.candles(BTCUSDT=90)
+        self.client.get_account_balances.return_value = balances(100, BTC=1)
+        self.client.get_book_ticker.side_effect = lambda sym: {
+            "bid": 100.0, "ask": 102.0, "mid": 101.0, "spread_pct": 0.02,
+        }
+        result2 = self.cycle()
+        self.assertEqual(result2["actions"][0]["status"], "BLOCKED")
+        self.assertIn("SPREAD_TOO_WIDE", result2["actions"][0]["detail"])
+        self.client.place_ioc_limit_order.assert_not_called()
+
     def test_enabled_earn_degrades_to_spot_when_subaccount_unsupported(self):
         self.settings = replace(self.settings, enable_simple_earn=True)
         self.candles(SOLUSDT=110)

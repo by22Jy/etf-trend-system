@@ -842,6 +842,59 @@ class TestV22ProductionHardening(unittest.TestCase):
         self.assertEqual(len(fake.earn_subscribes), 0)
         self.assertEqual(len(fake.placed_orders), 0)
 
+    # 31. 点差护栏买卖分离：0.8% 宽点差下拦截 BUY 与 REBALANCE_TRIM，但放行止损/清仓 SELL；>1.5% 极端坏报价仍拦截
+    def test_31_spread_guardrail_allows_exit_sell_but_blocks_buy_and_extreme_bad_quote(self):
+        mon_et = datetime(2026, 11, 30, 9, 40, tzinfo=ET_TZ)
+        # (a) 0.8% 点差：止损清仓放行，买入被拦
+        self._write_plan(intents=[
+            {
+                "intent_key": "SELL:SMH:EXIT_STOP_LOSS", "symbol": "SMH", "name": "美国半导体ETF",
+                "side": "SELL", "action_type": "EXIT_STOP_LOSS", "target_weight": 0.0,
+                "target_usd": 400.0, "ref_close": 200.0, "reason": "触发4.5xATR移动止损", "is_stop_loss": True,
+            },
+            {
+                "intent_key": "BUY:SPY:NEW_ENTRY", "symbol": "SPY", "name": "标普500ETF",
+                "side": "BUY", "action_type": "NEW_ENTRY", "target_weight": 0.40,
+                "target_usd": 600.0, "ref_close": 500.0, "reason": "站上MA200+2%", "is_stop_loss": False,
+            },
+        ])
+        fake = FakeBinanceClient(
+            cash_usdc="1500",
+            holdings={"SMH": "2"},
+            quotes={
+                "SMH": {"bidPrice": "199.20", "askPrice": "200.80"},  # spread = 0.80%
+                "SPY": {"bidPrice": "498.00", "askPrice": "502.00"},  # spread = 0.80%
+                "SCHD": {"bidPrice": "35.60", "askPrice": "35.62"},
+                "GLD": {"bidPrice": "250.00", "askPrice": "250.05"},
+            },
+        )
+        with patch.object(lb, "BinanceStocksClient", return_value=fake), patch.object(lb, "datetime") as mdt:
+            mdt.now.return_value = mon_et
+            lb.run_execute_mode(_dummy_settings(auto_earn_idle_usdc=False), True, False, "rspread1")
+        self.assertEqual([(o["symbol"], o["side"]) for o in fake.placed_orders], [("SMH", "SELL")])
+
+        # (b) 2.0% 极端坏报价：止损清仓亦受 1.5% 极端保护线拦截
+        self.state_path.unlink()
+        self._write_plan(intents=[{
+            "intent_key": "SELL:SMH:EXIT_STOP_LOSS", "symbol": "SMH", "name": "美国半导体ETF",
+            "side": "SELL", "action_type": "EXIT_STOP_LOSS", "target_weight": 0.0,
+            "target_usd": 400.0, "ref_close": 200.0, "reason": "触发4.5xATR移动止损", "is_stop_loss": True,
+        }])
+        fake2 = FakeBinanceClient(
+            cash_usdc="1500",
+            holdings={"SMH": "2"},
+            quotes={
+                "SMH": {"bidPrice": "198.00", "askPrice": "202.00"},  # spread = 2.00%
+                "SPY": {"bidPrice": "500.00", "askPrice": "500.10"},
+                "SCHD": {"bidPrice": "35.60", "askPrice": "35.62"},
+                "GLD": {"bidPrice": "250.00", "askPrice": "250.05"},
+            },
+        )
+        with patch.object(lb, "BinanceStocksClient", return_value=fake2), patch.object(lb, "datetime") as mdt:
+            mdt.now.return_value = mon_et
+            lb.run_execute_mode(_dummy_settings(auto_earn_idle_usdc=False), True, False, "rspread2")
+        self.assertEqual(fake2.placed_orders, [])
+
 
 if __name__ == "__main__":
     unittest.main()
