@@ -123,14 +123,57 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
     wl = settings.earn_whitelist
 
     is_spot_unified = (settings.wallet_type == "MAIN")
+    fund_transfer_notes: List[str] = []
+    if is_spot_unified and not status_only:
+        # MAIN 模式下若资金账户（FUND）收到美股分红/闲置稳定币，先经万向划转（FUNDING_MAIN）归集到 SPOT 再参与活期优化
+        min_fund_sweep = max(0.01, float(settings.earn_min_subscribe_usd))
+        transferred_any = False
+        for a in wl:
+            f_amt = snap["held_fund"].get(a, 0.0)
+            if f_amt < min_fund_sweep:
+                continue
+            if not is_live:
+                print(f"  [DRY-RUN 拟划转] FUND ${f_amt:,.2f} {a} -> SPOT（归集分红/闲置入池）")
+                fund_transfer_notes.append(f"• 🟡 **[模拟归集]** FUND `${f_amt:,.2f} {a}` → `SPOT`")
+                continue
+            try:
+                fund_free = client.get_funding_asset_balances([a])[a]["free"]
+                if float(fund_free) < min_fund_sweep:
+                    continue
+                pre_sp = client.get_spot_asset_balances([a])[a]["free"]
+                client.transfer_funding_to_spot(a, fund_free)
+                _wait_for_balance(
+                    lambda asset=a: client.get_spot_asset_balances([asset])[asset]["free"],
+                    pre_sp + fund_free * Decimal("0.98"),
+                    timeout_sec=10.0,
+                )
+                transferred_any = True
+                print(f"  ✅ [实盘归集] FUND ${fund_free:,.2f} {a} -> SPOT")
+                append_earn_audit(
+                    run_id, mode_tag, "FUND_TO_SPOT", "OK",
+                    f"FUNDING_MAIN {a} ${fund_free:.2f}",
+                    from_asset=f"{a}(FUND)", to_asset=f"{a}(SPOT)", amount_usd=f"{fund_free:.2f}",
+                )
+                fund_transfer_notes.append(f"• 🔄 **[实盘归集]** 资金账户 `${float(fund_free):,.2f} {a}` → `SPOT`")
+            except Exception as exc:
+                msg_f = f"FUND ${f_amt:,.2f} {a} → SPOT 划转失败（请确认 API 万向划转权限）: {exc}"
+                print(f"  {YELLOW}⚠️ {msg_f}{RESET}")
+                append_earn_audit(
+                    run_id, mode_tag, "FUND_TO_SPOT", "WARNING", str(exc),
+                    from_asset=f"{a}(FUND)", to_asset=f"{a}(SPOT)", amount_usd=f"{f_amt:.2f}",
+                )
+                fund_transfer_notes.append(f"• ⚠️ **[归集跳过]** {msg_f}")
+        if transferred_any:
+            snap = _load_live_snapshot(client, settings)
+
     # 扣除保留在主交易钱包里的现金缓冲，不让跨币搬运把 buffer 也转走！
     if is_spot_unified:
-        # 实测币安 Simple Earn API 仅接受 sourceAccount=SPOT：统一现货模式仅优化 SPOT + Earn（若 FUND 有残留则提示手动转入 SPOT）
+        # 实测币安 Simple Earn API 仅接受 sourceAccount=SPOT：统一现货模式仅优化 SPOT + Earn（FUND 分红已在上方自动归集）
         reserved_buf = min(snap["held_spot"].get("USDC", 0.0), settings.earn_keep_cash_buffer_usd)
         allocatable_by_asset = {a: snap["held_earn"][a] + snap["held_spot"][a] for a in wl}
         fund_leftover = sum(snap["held_fund"].values())
-        if fund_leftover > 1.0:
-            print(f"  {YELLOW}ℹ️  资金钱包(FUND)另有 ${fund_leftover:,.2f} 闲置稳定币；因币安活期 API 仅支持 SPOT，建议在 App 手动转入现货账户参与自动吃息。{RESET}")
+        if fund_leftover >= max(0.01, float(settings.earn_min_subscribe_usd)):
+            print(f"  {YELLOW}ℹ️  资金钱包(FUND)另有 ${fund_leftover:,.2f} 闲置稳定币；optimize --live 将尝试自动划转至 SPOT 参与吃息。{RESET}")
     else:
         reserved_buf = min(snap["held_fund"].get("USDC", 0.0), settings.earn_keep_cash_buffer_usd)
         allocatable_by_asset = dict(snap["total_by_asset"])
@@ -184,7 +227,7 @@ def run_optimize_mode(settings: RuntimeSettings, is_live: bool, status_only: boo
     summary_lines = [
         f"**模式**：`{mode_tag}` ｜ **总闲置**：`${snap['total_idle']:,.2f}`（可分配 `${allocatable_total:,.2f}`）",
         f"**白名单**：`{', '.join(wl)}`",
-    ] + [f"• {w}" for w in all_warnings]
+    ] + fund_transfer_notes + [f"• {w}" for w in all_warnings]
 
     if moves:
         print(f"\n{BOLD}【步骤 1：跨稳定币高息搬运（共 {len(moves)} 笔，每笔前实时刷新余额）】{RESET}")

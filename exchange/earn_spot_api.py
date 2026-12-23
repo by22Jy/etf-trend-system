@@ -55,6 +55,22 @@ class EarnSpotApiMixin:
             return self.get_spot_usdc_balance()
         return self.get_funding_usdc_balance()
 
+    def transfer_funding_to_spot(self, asset: str, amount: Decimal) -> Dict[str, Any]:
+        """POST /sapi/v1/asset/transfer (type=FUNDING_MAIN) — 将资金钱包分红/闲置稳定币零手续费划转至现货钱包。"""
+        amt_q = Decimal(str(amount)).quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
+        if amt_q <= 0:
+            raise ValueError(f"划转金额必须为正: {amount}")
+        return self._request(
+            "POST",
+            OFFICIAL_ENDPOINTS["universal_transfer"],
+            params={
+                "type": "FUNDING_MAIN",
+                "asset": asset.upper(),
+                "amount": decimal_to_plain_str(amt_q),
+            },
+            signed=True,
+        )
+
     # -------------------------------------------------------------------------
     # 二（续）、币安活期理财（Simple Earn Flexible USDC）查询与自动存取
     # -------------------------------------------------------------------------

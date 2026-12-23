@@ -79,6 +79,8 @@ class FakeEarnClient:
         self.spot_orders = []
         self.redeems = []
         self.subscribes = []
+        self.fund_transfers = []
+        self.fail_fund_transfer = False
         self.partial_fill_ratio = Decimal("1")
         self.fee_rate = Decimal("0")
         self.timeout_first_order = False
@@ -103,6 +105,16 @@ class FakeEarnClient:
 
     def get_spot_asset_balances(self, assets):
         return {a.upper(): {"free": self.spot.get(a.upper(), Decimal("0")), "locked": Decimal("0"), "total": self.spot.get(a.upper(), Decimal("0"))} for a in assets}
+
+    def transfer_funding_to_spot(self, asset, amount):
+        if self.fail_fund_transfer:
+            raise RuntimeError("API key lacks permitsUniversalTransfer")
+        a = asset.upper()
+        amt = min(self.fund.get(a, Decimal("0")), Decimal(str(amount)))
+        self.fund[a] = self.fund.get(a, Decimal("0")) - amt
+        self.spot[a] = self.spot.get(a, Decimal("0")) + amt
+        self.fund_transfers.append((a, amt))
+        return {"tranId": 999999}
 
     def get_spot_book_ticker(self, symbol):
         return self.tickers[symbol]
@@ -483,6 +495,41 @@ class TestEarnOptimizerV2(unittest.TestCase):
         # 确认零 FUND 申购/赎回调用（100% 遵循币安 Simple Earn API 只接受 SPOT 的真实约束！）
         self.assertTrue(all(dst == "SPOT" for _, _, dst in fake.redeems))
         self.assertTrue(all(src == "SPOT" for _, _, src in fake.subscribes))
+
+    # 17. MAIN 模式下资金账户收到分红稳定币 -> 自动万向划转 FUND->SPOT 并立刻存入活期吃息
+    def test_17_main_mode_auto_sweeps_fund_dividends_to_spot_and_earn(self):
+        cfg = _cfg(wallet_type="MAIN", earn_min_subscribe_usd=0.1)
+        prods = _sample_products()
+        prods["USDC"] = {"asset": "USDC", "product_id": "USDC001", "base_apr": 0.0209, "tiers": {"0-5000USDC": "0.03"}, "can_purchase": True, "is_sold_out": False, "total_top_apr": 0.0509, "min_purchase": Decimal("0.01")}
+        for k in ("USDT", "RLUSD", "U", "USD1"):
+            prods[k]["tiers"] = {}
+            prods[k]["base_apr"] = 0.01
+            prods[k]["total_top_apr"] = 0.01
+        fake = FakeEarnClient(fund={"USDC": "3.91"}, spot={"USDC": "0.31"}, earn={"USDC": "1382.91"}, products=prods)
+        with patch.object(eo, "BinanceStocksClient", return_value=fake), patch.object(eo, "send_webhook") as mwh, patch.object(eo.time, "sleep"):
+            eo.run_optimize_mode(cfg, is_live=True, status_only=False, run_id="r17")
+        self.assertEqual(fake.fund_transfers, [("USDC", Decimal("3.91"))])
+        self.assertEqual(fake.fund["USDC"], Decimal("0"))
+        self.assertTrue(any(a == "USDC" and src == "SPOT" and amt == Decimal("4.22") for a, amt, src in fake.subscribes))
+        self.assertAlmostEqual(float(fake.earn["USDC"]), 1387.13, places=2)
+        self.assertEqual(mwh.call_args.kwargs.get("template"), "green")
+
+    # 18. MAIN 模式下若万向划转失败（如无权限），告警但不阻断现有 SPOT 闲置资金自动入池
+    def test_18_main_mode_fund_transfer_failure_does_not_block_spot_sweep(self):
+        cfg = _cfg(wallet_type="MAIN", earn_min_subscribe_usd=0.1)
+        prods = _sample_products()
+        prods["USDC"] = {"asset": "USDC", "product_id": "USDC001", "base_apr": 0.0209, "tiers": {"0-5000USDC": "0.03"}, "can_purchase": True, "is_sold_out": False, "total_top_apr": 0.0509, "min_purchase": Decimal("0.01")}
+        for k in ("USDT", "RLUSD", "U", "USD1"):
+            prods[k]["tiers"] = {}
+            prods[k]["base_apr"] = 0.01
+            prods[k]["total_top_apr"] = 0.01
+        fake = FakeEarnClient(fund={"USDC": "3.91"}, spot={"USDC": "0.50"}, earn={"USDC": "1000.00"}, products=prods)
+        fake.fail_fund_transfer = True
+        with patch.object(eo, "BinanceStocksClient", return_value=fake), patch.object(eo, "send_webhook") as mwh, patch.object(eo.time, "sleep"):
+            eo.run_optimize_mode(cfg, is_live=True, status_only=False, run_id="r18")
+        self.assertEqual(fake.fund["USDC"], Decimal("3.91"))
+        self.assertTrue(any(a == "USDC" and src == "SPOT" and amt == Decimal("0.50") for a, amt, src in fake.subscribes))
+        self.assertIn("归集跳过", mwh.call_args.kwargs.get("body", ""))
 
 
 if __name__ == "__main__":

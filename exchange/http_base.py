@@ -29,6 +29,7 @@ OFFICIAL_ENDPOINTS: Dict[str, str] = {
     "disclaimer": "/sapi/v1/equity/account/disclaimer",
     "funding_wallet": "/sapi/v1/asset/get-funding-asset",
     "spot_wallet": "/sapi/v3/asset/getUserAsset",
+    "universal_transfer": "/sapi/v1/asset/transfer",
     "earn_flexible_list": "/sapi/v1/simple-earn/flexible/list",
     "earn_flexible_position": "/sapi/v1/simple-earn/flexible/position",
     "earn_flexible_subscribe": "/sapi/v1/simple-earn/flexible/subscribe",
