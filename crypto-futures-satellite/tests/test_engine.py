@@ -180,3 +180,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(stop_trigger(META, 104.999, -1), "104.99")
         self.assertAlmostEqual(e.market_fill(99, 100, 1, .0005), 100.05)
         self.assertAlmostEqual(e.market_fill(99, 100, -1, .0005), 98.9505)
+
+    def test_direction_mode_and_adverse_funding_guard(self):
+        short_ind = e.indicators(bars_1h(self.bar, close=95), bars_4h(self.now), bars_1d(self.now), self.now, self.bar)
+        # short_only blocks long signals and allows short signals
+        self.assertIsNone(e.entry_signal(self.ind, 105, 105.1, 0.0, direction_mode="short_only"))
+        self.assertIsNotNone(e.entry_signal(short_ind, 95, 95.1, 0.0, direction_mode="short_only"))
+        # long_only blocks short signals and allows long signals
+        self.assertIsNone(e.entry_signal(short_ind, 95, 95.1, 0.0, direction_mode="long_only"))
+        self.assertIsNotNone(e.entry_signal(self.ind, 105, 105.1, 0.0, direction_mode="long_only"))
+        # Adverse funding hard-block: long paying > 0.0005 blocked, long receiving (-0.001) allowed
+        self.assertIsNone(e.entry_signal(self.ind, 105, 105.1, 0.0006, max_adverse_funding=0.0005))
+        self.assertIsNotNone(e.entry_signal(self.ind, 105, 105.1, -0.001, max_adverse_funding=0.0005))
+        # Short paying (negative funding < -0.0005) blocked, short receiving (+0.001) allowed
+        self.assertIsNone(e.entry_signal(short_ind, 95, 95.1, -0.0006, max_adverse_funding=0.0005))
+        self.assertIsNotNone(e.entry_signal(short_ind, 95, 95.1, 0.001, max_adverse_funding=0.0005))

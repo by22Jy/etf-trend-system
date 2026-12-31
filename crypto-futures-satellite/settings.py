@@ -18,6 +18,9 @@ class Settings:
     max_leverage: int = 8
     fee: float = 0.0005
     slippage: float = 0.0005
+    direction_mode: str = "both"
+    max_adverse_funding_rate: float = 0.0
+    dynamic_atr_trailing: bool = True
     api_key: str = ""
     api_secret: str = ""
     webhook: str = ""
@@ -33,7 +36,9 @@ class Settings:
                 and (self.rank_change_size > 0 or self.rank_volume_size > 0)
                 and math.isfinite(self.max_capital_usd)
                 and self.max_capital_usd > 0 and 1 <= self.max_leverage <= 125
-                and 0 <= self.fee < 1 and 0 <= self.slippage < 1):
+                and 0 <= self.fee < 1 and 0 <= self.slippage < 1
+                and self.direction_mode in ("both", "long_only", "short_only")
+                and math.isfinite(self.max_adverse_funding_rate) and 0 <= self.max_adverse_funding_rate < 1):
             raise ValueError("invalid H2 configuration")
 
     @classmethod
@@ -45,12 +50,16 @@ class Settings:
                     key, val = line.split("=", 1)
                     values[key.strip()] = val.strip().strip('"\'')
         values.update(os.environ)
+        dyn_raw = values.get("FUTURES_DYNAMIC_ATR_TRAILING", "true").strip().lower()
         return cls(
             min_quote_volume_24h=float(values.get("FUTURES_MIN_QUOTE_VOLUME_24H", "5000000")),
             rank_change_size=int(values.get("FUTURES_RANK_CHANGE_SIZE", "25")),
             rank_volume_size=int(values.get("FUTURES_RANK_VOLUME_SIZE", values.get("FUTURES_RANK_TOP_N", "35"))),
             max_capital_usd=float(values.get("FUTURES_MAX_CAPITAL_USD", "500")),
             max_leverage=int(values.get("FUTURES_MAX_LEVERAGE", "8")),
+            direction_mode=values.get("FUTURES_DIRECTION_MODE", "both").strip().lower() or "both",
+            max_adverse_funding_rate=float(values.get("FUTURES_MAX_ADVERSE_FUNDING_RATE", "0")),
+            dynamic_atr_trailing=dyn_raw in ("1", "true", "yes", "on"),
             api_key=values.get("FUTURES_BINANCE_API_KEY", ""),
             api_secret=values.get("FUTURES_BINANCE_API_SECRET", ""),
             webhook=values.get("FUTURES_FEISHU_WEBHOOK", ""),

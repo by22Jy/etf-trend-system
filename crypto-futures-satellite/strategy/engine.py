@@ -137,8 +137,8 @@ def stop_distance(entry, atr):
     return max(2.5 * atr, 0.04 * entry)
 
 
-def entry_signal(ind, bid, ask, funding, slippage=0.0005):
-    if not all(map(isfinite, (bid, ask, funding, slippage))) or not 0 < bid <= ask:
+def entry_signal(ind, bid, ask, funding, slippage=0.0005, direction_mode="both", max_adverse_funding=0.0):
+    if not all(map(isfinite, (bid, ask, funding, slippage, max_adverse_funding))) or not 0 < bid <= ask:
         return None
     if (ask - bid) / ((bid + ask) / 2) > 0.0025:
         return None
@@ -147,6 +147,10 @@ def entry_signal(ind, bid, ask, funding, slippage=0.0005):
     elif max(ind.close, ask) < min(ind.prior_low_240, ind.ema20_4h, ind.ema50_1d):
         direction = -1
     else:
+        return None
+    if (direction_mode == "short_only" and direction != -1) or (direction_mode == "long_only" and direction != 1):
+        return None
+    if max_adverse_funding > 0 and direction * funding > max_adverse_funding:
         return None
     fill = market_fill(bid, ask, direction, slippage)
     if abs(fill - ind.close) > 0.75 * ind.atr14_4h:

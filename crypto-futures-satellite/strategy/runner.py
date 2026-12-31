@@ -500,7 +500,8 @@ class Runner:
                 if ind is None:
                     raise RuntimeError("current closed 1H kline unavailable")
                 pos = self.positions[symbol]
-                pos["atr"] = ind.atr14_4h
+                if self.cfg.dynamic_atr_trailing:
+                    pos["atr"] = ind.atr14_4h
                 if engine.donchian_exit(ind, pos["direction"]):
                     self.close(symbol, pos, "DONCHIAN_5D_EXIT")
             except (RuntimeError, KeyError, ValueError) as exc:
@@ -531,6 +532,8 @@ class Runner:
                             ind, *self.book(symbol),
                             float(self.premiums[symbol]["lastFundingRate"]),
                             slippage=self.cfg.slippage,
+                            direction_mode=self.cfg.direction_mode,
+                            max_adverse_funding=self.cfg.max_adverse_funding_rate,
                         )
                     except (KeyError, TypeError, ValueError) as exc:
                         log.warning("signal evaluation failed for %s: %s", symbol, exc)
