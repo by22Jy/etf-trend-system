@@ -138,7 +138,9 @@ def stop_distance(entry, atr):
 
 
 def entry_signal(ind, bid, ask, funding, slippage=0.0005, direction_mode="both", max_adverse_funding=0.0):
-    if not all(map(isfinite, (bid, ask, funding, slippage, max_adverse_funding))) or not 0 < bid <= ask:
+    if direction_mode not in ("both", "long_only", "short_only"):
+        raise ValueError(f"invalid direction_mode: {direction_mode!r}")
+    if not all(map(isfinite, (bid, ask, funding, slippage, max_adverse_funding))) or not 0 < bid <= ask or max_adverse_funding < 0:
         return None
     if (ask - bid) / ((bid + ask) / 2) > 0.0025:
         return None

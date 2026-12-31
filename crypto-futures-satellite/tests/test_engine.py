@@ -195,3 +195,14 @@ class EngineTests(unittest.TestCase):
         # Short paying (negative funding < -0.0005) blocked, short receiving (+0.001) allowed
         self.assertIsNone(e.entry_signal(short_ind, 95, 95.1, -0.0006, max_adverse_funding=0.0005))
         self.assertIsNotNone(e.entry_signal(short_ind, 95, 95.1, 0.001, max_adverse_funding=0.0005))
+        # Invalid direction_mode raises; negative max_adverse_funding rejected
+        with self.assertRaises(ValueError):
+            e.entry_signal(self.ind, 105, 105.1, 0.0, direction_mode="short")
+        self.assertIsNone(e.entry_signal(self.ind, 105, 105.1, 0.0, max_adverse_funding=-0.001))
+        # Settings validation
+        with self.assertRaises(ValueError):
+            Settings(direction_mode="short")
+        with self.assertRaises(ValueError):
+            Settings(max_adverse_funding_rate=-0.01)
+        with self.assertRaises(ValueError):
+            Settings(dynamic_atr_trailing="false")  # type: ignore[arg-type]

@@ -411,6 +411,29 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different API key"):
             self.run_cycle(LIVE)
 
+    def test_runner_direction_mode_funding_guard_and_static_atr_toggle(self):
+        # short_only blocks long breakout entry
+        self.cfg = replace(self.cfg, direction_mode="short_only")
+        self.assertFalse(self.run_cycle(PAPER)["positions"])
+        # max_adverse_funding_rate blocks high positive funding on long entry
+        self.cfg = replace(self.cfg, direction_mode="both", max_adverse_funding_rate=0.0005)
+        self.api.funding_rate = 0.001
+        self.api.now += B
+        self.assertFalse(self.run_cycle(PAPER)["positions"])
+        # dynamic_atr_trailing=False freezes entry ATR across subsequent 1H scans
+        self.cfg = replace(self.cfg, max_adverse_funding_rate=0.0, dynamic_atr_trailing=False)
+        self.api.funding_rate = 0.0
+        self.api.now += B
+        pos = self.run_cycle(PAPER)["positions"][S]
+        entry_atr = pos["atr"]
+        self.api.now += B
+        with patch.object(self.api, "bars", side_effect=lambda sym, now, interval, limit: (
+            [[now - (limit - i) * 4 * B, "100", "120", "80", "100", "10", now - (limit - i - 1) * 4 * B - 1]
+             for i in range(limit)] if interval == "4h" else self.api.__class__.bars(self.api, sym, now, interval, limit)
+        )):
+            pos2 = self.run_cycle(PAPER)["positions"][S]
+        self.assertEqual(pos2["atr"], entry_atr)
+
     def test_cli_default_paper_and_requires_live_confirmation(self):
         with patch("live_bot.Settings.load", return_value=self.cfg), patch("live_bot.BinanceFutures", return_value=self.api) as factory:
             with contextlib.redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:

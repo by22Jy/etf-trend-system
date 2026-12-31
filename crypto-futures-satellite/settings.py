@@ -38,7 +38,8 @@ class Settings:
                 and self.max_capital_usd > 0 and 1 <= self.max_leverage <= 125
                 and 0 <= self.fee < 1 and 0 <= self.slippage < 1
                 and self.direction_mode in ("both", "long_only", "short_only")
-                and math.isfinite(self.max_adverse_funding_rate) and 0 <= self.max_adverse_funding_rate < 1):
+                and math.isfinite(self.max_adverse_funding_rate) and 0 <= self.max_adverse_funding_rate < 1
+                and isinstance(self.dynamic_atr_trailing, bool)):
             raise ValueError("invalid H2 configuration")
 
     @classmethod
@@ -50,7 +51,13 @@ class Settings:
                     key, val = line.split("=", 1)
                     values[key.strip()] = val.strip().strip('"\'')
         values.update(os.environ)
-        dyn_raw = values.get("FUTURES_DYNAMIC_ATR_TRAILING", "true").strip().lower()
+        dyn_raw = values.get("FUTURES_DYNAMIC_ATR_TRAILING", "").strip().lower()
+        if dyn_raw in ("", "1", "true", "yes", "on"):
+            dynamic_atr = True
+        elif dyn_raw in ("0", "false", "no", "off"):
+            dynamic_atr = False
+        else:
+            raise ValueError(f"invalid FUTURES_DYNAMIC_ATR_TRAILING: {dyn_raw!r}")
         return cls(
             min_quote_volume_24h=float(values.get("FUTURES_MIN_QUOTE_VOLUME_24H", "5000000")),
             rank_change_size=int(values.get("FUTURES_RANK_CHANGE_SIZE", "25")),
@@ -58,8 +65,8 @@ class Settings:
             max_capital_usd=float(values.get("FUTURES_MAX_CAPITAL_USD", "500")),
             max_leverage=int(values.get("FUTURES_MAX_LEVERAGE", "8")),
             direction_mode=values.get("FUTURES_DIRECTION_MODE", "both").strip().lower() or "both",
-            max_adverse_funding_rate=float(values.get("FUTURES_MAX_ADVERSE_FUNDING_RATE", "0")),
-            dynamic_atr_trailing=dyn_raw in ("1", "true", "yes", "on"),
+            max_adverse_funding_rate=float(values.get("FUTURES_MAX_ADVERSE_FUNDING_RATE", "0") or "0"),
+            dynamic_atr_trailing=dynamic_atr,
             api_key=values.get("FUTURES_BINANCE_API_KEY", ""),
             api_secret=values.get("FUTURES_BINANCE_API_SECRET", ""),
             webhook=values.get("FUTURES_FEISHU_WEBHOOK", ""),
